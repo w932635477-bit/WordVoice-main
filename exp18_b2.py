@@ -137,7 +137,7 @@ def main() -> None:
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", OUT],
         capture_output=True, text=True, check=True,
     ).stdout.strip()
-    print(f"B1 完成: {OUT} 总长 {dur}s(目标 ≈8.52s,含拼接淡化损失)")
+    print(f"B2 完成: {OUT} 总长 {dur}s(目标 ≈8.52s,含拼接淡化损失)")
 
 
 if __name__ == "__main__":
