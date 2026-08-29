@@ -125,7 +125,7 @@ def extract_f0_energy_crepe_words(
     log_energy=True,
     remove_outlier=False,
     periodicity_threshold=0.2,
-    device='cuda'
+    device='cpu'  # Mac 版:原为 'cuda',Mac 无 CUDA(CPU 跑 torchcrepe 足够)
 ):
     """
     TorchCREPE + FS2 风格 F0 & Energy 提取，映射到字级 (word-level)。
@@ -294,7 +294,7 @@ def extract_f0_energy_crepe_words(
     return result
 
 def extract_words_dsp(wav_path, words):
-    result = extract_f0_energy_crepe_words(wav_path, words, log_f0=True, log_energy=True, device='cuda')
+    result = extract_f0_energy_crepe_words(wav_path, words, log_f0=True, log_energy=True, device='cpu')  # Mac 版:原 'cuda'
     f0 = result['f0_words'].tolist()
     eng = result['energy_words'].tolist()
     tone = result['tone_words'].tolist()

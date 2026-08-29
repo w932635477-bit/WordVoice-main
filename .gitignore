@@ -1,0 +1,8 @@
+# Mac 本地适配新增(2026-08-29)
+__pycache__/
+*.pyc
+*.egg-info/
+checkpoints/
+*.log
+*.wav
+.venv/
