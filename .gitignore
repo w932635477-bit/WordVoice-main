@@ -6,3 +6,6 @@ checkpoints/
 *.log
 *.wav
 .venv/
+.env
+.DS_Store
+.infigraph/

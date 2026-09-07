@@ -1,0 +1,126 @@
+{
+  "_doc": "方言种子注册表:项目方言选择器的数据源。新增一种方言=放一段约10s真人录音(24k mono wav)+填一条记录。transcript 必须与录音逐字对应(zero-shot 的 prompt_text)。",
+  "zh_cn": {
+    "label": "普通话",
+    "wav": "dialect_ref/zh_cn.wav",
+    "transcript": "今天天气真好，我们一起去菜市场，买了苹果和梨，还顺便逛了逛书店。"
+  },
+  "zh_tw": {
+    "label": "国语(台腔)",
+    "wav": "dialect_ref/zh_tw.wav",
+    "transcript": "今天天气真好，我们一起去菜市场，买了苹果和梨，还顺便逛了逛书店。"
+  },
+  "zh_hk": {
+    "label": "粤语",
+    "wav": "dialect_ref/cantonese.wav",
+    "transcript": "今天天气好好，我哋一齐去街市，买啲苹果同梨。"
+  },
+  "d_yue_f": {
+    "label": "广东话(女声)",
+    "wav": "dialect_ref/d_yue_f.wav",
+    "transcript": "今日天气好好，我哋一齐去街市，买啲苹果同梨，顺便去逛下书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用广东话表达。」;用户判听=正宗,通过"
+  },
+  "d_yue_m": {
+    "label": "广东话(男声)",
+    "wav": "dialect_ref/d_yue_m.wav",
+    "transcript": "今日天气好好，我哋一齐去街市，买啲苹果同梨，顺便去逛下书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):系统音色(粤/东北/陕专用,自带方言);用户判听=正宗,通过"
+  },
+  "d_minnan_f": {
+    "label": "闽南话(女声)",
+    "wav": "dialect_ref/d_minnan_f.wav",
+    "transcript": "今仔日天气真好，咱做伙去菜市场，买苹果佮梨，顺续去逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):系统音色 longanmin_v3(闽南专用);用户判听=正宗,通过"
+  },
+  "d_minnan_m": {
+    "label": "闽南话(男声)",
+    "wav": "dialect_ref/d_minnan_m.wav",
+    "transcript": "今仔日天气真好，咱做伙去菜市场，买苹果佮梨，顺续去逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):复刻音色 dvxmale + 增强指令「请用地道的X话表达，口音要浓。」;用户判听=正宗,通过"
+  },
+  "d_sichuan_f": {
+    "label": "四川话(女声)",
+    "wav": "dialect_ref/d_sichuan_f.wav",
+    "transcript": "今天天气巴适得板，我们一起去菜市场，买点儿苹果跟梨儿，再顺便逛一哈书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用四川话表达。」;用户判听=正宗,通过"
+  },
+  "d_sichuan_m": {
+    "label": "四川话(男声)",
+    "wav": "dialect_ref/d_sichuan_m.wav",
+    "transcript": "今天天气巴适得板，我们一起去菜市场，买点儿苹果跟梨儿，再顺便逛一哈书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):复刻音色 dvxmale + 增强指令「请用地道的X话表达，口音要浓。」;用户判听=正宗,通过"
+  },
+  "d_dongbei_f": {
+    "label": "东北话(女声)",
+    "wav": "dialect_ref/d_dongbei_f.wav",
+    "transcript": "今儿个天儿贼拉好，咱俩一块儿去菜市场，整点儿苹果和梨，顺道再逛逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用东北话表达。」;用户判听=正宗,通过"
+  },
+  "d_dongbei_m": {
+    "label": "东北话(男声)",
+    "wav": "dialect_ref/d_dongbei_m.wav",
+    "transcript": "今儿个天儿贼拉好，咱俩一块儿去菜市场，整点儿苹果和梨，顺道再逛逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):系统音色(粤/东北/陕专用,自带方言);用户判听=正宗,通过"
+  },
+  "d_shaanxi_f": {
+    "label": "陕西话(女声)",
+    "wav": "dialect_ref/d_shaanxi_f.wav",
+    "transcript": "今儿天气美得很，咱一搭去菜市场，买些苹果和梨，再顺带把书店逛一逛。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用陕西话表达。」;用户判听=正宗,通过"
+  },
+  "d_shaanxi_m": {
+    "label": "陕西话(男声)",
+    "wav": "dialect_ref/d_shaanxi_m.wav",
+    "transcript": "今儿天气美得很，咱一搭去菜市场，买些苹果和梨，再顺带把书店逛一逛。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):系统音色(粤/东北/陕专用,自带方言);用户判听=正宗,通过"
+  },
+  "d_shandong_f": {
+    "label": "山东话(女声)",
+    "wav": "dialect_ref/d_shandong_f.wav",
+    "transcript": "今儿个天气真好，咱去菜市场，买苹果跟梨，再顺便逛逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用山东话表达。」;用户判听=正宗,通过"
+  },
+  "d_shandong_m": {
+    "label": "山东话(男声)",
+    "wav": "dialect_ref/d_shandong_m.wav",
+    "transcript": "今儿个天气真好，咱去菜市场，买苹果跟梨，再顺便逛逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):复刻音色 dvxmale + 增强指令「请用地道的X话表达，口音要浓。」;用户判听=正宗,通过"
+  },
+  "d_henan_f": {
+    "label": "河南话(女声)",
+    "wav": "dialect_ref/d_henan_f.wav",
+    "transcript": "今儿个天气真得劲儿，咱一块儿去菜市场，买点苹果跟梨，再顺道儿逛逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用河南话表达。」;用户判听=正宗,通过"
+  },
+  "d_henan_m": {
+    "label": "河南话(男声)",
+    "wav": "dialect_ref/d_henan_m.wav",
+    "transcript": "今儿个天气真得劲儿，咱一块儿去菜市场，买点苹果跟梨，再顺道儿逛逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):复刻音色 dvxmale + 增强指令「请用地道的X话表达，口音要浓。」;用户判听=正宗,通过"
+  },
+  "d_hunan_f": {
+    "label": "湖南话(女声)",
+    "wav": "dialect_ref/d_hunan_f.wav",
+    "transcript": "今天天气蛮好滴，我们一起克菜市场，买点苹果和梨，再顺便逛下书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用湖南话表达。」;用户判听=正宗,通过"
+  },
+  "d_hunan_m": {
+    "label": "湖南话(男声)",
+    "wav": "dialect_ref/d_hunan_m.wav",
+    "transcript": "今天天气蛮好滴，我们一起克菜市场，买点苹果和梨，再顺便逛下书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):复刻音色 dvxmale + 增强指令「请用地道的X话表达，口音要浓。」;用户判听=正宗,通过"
+  },
+  "d_anhui_f": {
+    "label": "安徽话(女声)",
+    "wav": "dialect_ref/d_anhui_f.wav",
+    "transcript": "今天天气真好滴很，我们一起去菜市场，买苹果跟梨，再顺便逛逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用安徽话表达。」;用户判听=正宗,通过"
+  },
+  "d_anhui_m": {
+    "label": "安徽话(男声)",
+    "wav": "dialect_ref/d_anhui_m.wav",
+    "transcript": "今天天气真好滴很，我们一起去菜市场，买苹果跟梨，再顺便逛逛书店。",
+    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):复刻音色 dvxmale + 增强指令「请用地道的X话表达，口音要浓。」;用户判听=正宗,通过"
+  }
+}

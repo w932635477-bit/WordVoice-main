@@ -1,0 +1,30 @@
+{
+  "model": "cosyvoice-v3-flash",
+  "voice_female_instruct": "longanhuan_v3",
+  "texts": {
+    "yue": "今日天气好好，我哋一齐去街市，买啲苹果同梨，顺便去逛下书店。",
+    "dongbei": "今儿个天儿贼拉好，咱俩一块儿去菜市场，整点儿苹果和梨，顺道再逛逛书店。",
+    "shaanxi": "今儿天气美得很，咱一搭去菜市场，买些苹果和梨，再顺带把书店逛一逛。",
+    "shandong": "今儿个天气真好，咱去菜市场，买苹果跟梨，再顺便逛逛书店。",
+    "sichuan": "今天天气巴适得板，我们一起去菜市场，买点儿苹果跟梨儿，再顺便逛一哈书店。",
+    "henan": "今儿个天气真得劲儿，咱一块儿去菜市场，买点苹果跟梨，再顺道儿逛逛书店。",
+    "hunan": "今天天气蛮好滴，我们一起克菜市场，买点苹果和梨，再顺便逛下书店。",
+    "anhui": "今天天气真好滴很，我们一起去菜市场，买苹果跟梨，再顺便逛逛书店。",
+    "minnan": "今仔日天气真好，咱做伙去菜市场，买苹果佮梨，顺续去逛书店。"
+  },
+  "generated": [
+    "out_api_seed/api_yue_f.wav",
+    "out_api_seed/api_dongbei_f.wav",
+    "out_api_seed/api_shaanxi_f.wav",
+    "out_api_seed/api_shandong_f.wav",
+    "out_api_seed/api_sichuan_f.wav",
+    "out_api_seed/api_henan_f.wav",
+    "out_api_seed/api_hunan_f.wav",
+    "out_api_seed/api_anhui_f.wav",
+    "out_api_seed/api_minnan_f.wav",
+    "out_api_seed/api_yue_m.wav",
+    "out_api_seed/api_dongbei_m.wav",
+    "out_api_seed/api_shaanxi_m.wav"
+  ],
+  "date": "2026-09-07 16:50"
+}
