@@ -37,8 +37,20 @@ RULES = {
     'dur_dev': 0.02,     # 板眼:总时长偏差 ≤2%(锁模板)
     'dyn_ratio': 0.6,    # 板眼:动态范围 ≥模板 60%
     'dnsmos_gap': 0.15,  # 音质:DNSMOS OVRL ≥模板-0.15
-    'break_ratio': 0.3,  # 板眼:断裂 ≤max(10, 模板口径30%)
     'tail_db': 1.5,      # 杂音尾音:字尾4-8kHz绝对能量偏差≤±1.5dB(星爷v4事故标定)
+    # 2026-09-08 架构修复新增:9/9 PASS 与人耳崩坏并存实证了原闸门盲区,以下四维
+    # 与用户历史判听对齐标定(已批件 driftfix_hifi 过 / 崩坏件拒,断点见各注释)
+    'break_abs': 6,           # 板眼:断裂绝对线(已批3/崩坏9;原相对线对模板口径40恒放行)
+    'warp_gate': 0.32,        # 板眼:字级扭曲暴力度(已批27.3%/崩坏37.7%,因子<0.67或>1.5)
+    'pause_margin': 30,      # 板眼:成品气口≤模板+30(-42dB≥80ms口径;2026-09-08 复校:已批39/
+                              # 崩坏40 无区分度,数量不是质量载体;新链删样本+-36dB包络门限暴露
+                              # 字间自然衰减真空(32处,听感软过渡)。降级为灾难防线(50+级切碎),
+                              # 连贯性由断裂绝对线+删样本式气口移植保障)
+    'seg_jump_margin': 48,   # 电平:相邻有声段RMS跳变>3dB处数≤模板+48(已批实测59,竹板段间
+                              # 能量跳变是材性;新链响度归一+包络移植后33,优于已批——防极端
+                              # 拼接未归一类劣化)
+    'dnsmos_final_gap': 0.25, # 音质:成品DNSMOS底线(防2.0级崩;机判对听感敏感度有限,纯底线)
+    'dnsmos_final_abs': 2.2,
 }
 
 
@@ -115,6 +127,52 @@ def breaks(y: np.ndarray, pause_centers: list) -> list:
     return agg
 
 
+def pauses(y: np.ndarray, thresh_db: float = -42.0, min_gap: float = 0.08) -> list:
+    """静音断口(≥min_gap 秒)→ [(中心, 时长)]。气口结构指标用:断裂测骤降模式,
+    气口测真空静音——连唱体材被句读切碎时断口数暴涨(模板11/崩坏40)。"""
+    rms = librosa.feature.rms(y=y, frame_length=int(0.05 * SR), hop_length=int(0.025 * SR))[0]
+    db = 20 * np.log10(rms + 1e-9)
+    silent = db < thresh_db
+    out, start = [], None
+    for i, s in enumerate(silent):
+        if s and start is None:
+            start = i
+        elif not s and start is not None:
+            if (i - start) * 0.025 >= min_gap:
+                out.append(((start + i) / 2 * 0.025, (i - start) * 0.025))
+            start = None
+    if start is not None and (len(silent) - start) * 0.025 >= min_gap:
+        out.append(((start + len(silent)) / 2 * 0.025, (len(silent) - start) * 0.025))
+    return out
+
+
+def seg_level_jumps(y: np.ndarray, ps: list, thresh_db: float = 3.0) -> int:
+    """相邻有声段 RMS 差 >thresh_db 计数:段间电平忽大忽小(拼接未归一/包络移植失效)。"""
+    if not ps:
+        return 0
+    bounds = sorted({0.0, len(y) / SR} | {b for c, d in ps for b in (c - d / 2, c + d / 2)})
+    lv = []
+    for a, b in zip(bounds, bounds[1:]):
+        seg = y[int(a * SR):int(b * SR)]
+        if len(seg) < int(0.15 * SR):
+            continue
+        lv.append(10 * np.log10(np.mean(seg ** 2) + 1e-12))
+    return sum(1 for x, z in zip(lv, lv[1:]) if abs(z - x) > thresh_db)
+
+
+def warp_violence(gen_words_json: str, tpl_words_json: str) -> float | None:
+    """E 步字级时长因子出界占比(<0.67 或 >1.5):不清晰/卡顿的直接载体。
+    口径与 voice_clone._word_warp 一致(C 步自愈与 G 步闸门同尺;裁边后
+    gen 轴→S' 轴的全局 scale≈1,直接字时长比)。"""
+    try:
+        gw, tw = json.load(open(gen_words_json)), json.load(open(tpl_words_json))
+    except (OSError, json.JSONDecodeError):
+        return None
+    facs = np.array([(t['end'] - t['start']) / max(g['end'] - g['start'], 1e-3)
+                     for g, t in zip(gw, tw)])
+    return float(((facs < 0.67) | (facs > 1.5)).mean())
+
+
 def dnsmos(y: np.ndarray) -> dict:
     """DNSMOS SIG/BAK/OVRL(官方 onnx 本地跑;绝对分仅同链路可比)。"""
     import onnxruntime as ort
@@ -155,14 +213,16 @@ def measure(path: str) -> dict:
 
 
 def compare(audio: str, template: str, words_json: str | None = None,
-            dns_base: str | None = None) -> dict:
+            dns_base: str | None = None, gen_words_json: str | None = None) -> dict:
     """全指标测量 + 相对模板规则判定。words_json=模板字级时间戳(板眼句读排除用)。
 
     dns_base=DNSMOS 基件(微移前中间件,缺省=成品自身)。jitter 注入与 DNSMOS
     物理反相关(DNSMOS 把周期抖动计为失真,人耳计为自然——真唱腔 OVRL 也不高),
-    故音质指标在微移前工位测,自然度指标(jitter/HF)在成品工位测。"""
+    故音质指标在微移前工位测,自然度指标(jitter/HF)在成品工位测。
+    gen_words_json=生成轴字时间戳(字级扭曲暴力度用,C 步自愈与闸门同尺)。"""
     a, t = measure(audio), measure(template)
     a['dnsmos'], t['dnsmos'] = dnsmos(load(dns_base or audio)), dnsmos(load(template))
+    a['dnsmos_final'] = dnsmos(load(audio))
 
     pause_centers = []
     if words_json:
@@ -171,6 +231,11 @@ def compare(audio: str, template: str, words_json: str | None = None,
                          for i in range(len(w) - 1) if w[i + 1]['start'] - w[i]['end'] >= 0.12]
     a['breaks'] = breaks(load(audio), pause_centers)
     t['breaks'] = breaks(load(template), pause_centers)
+    a['pauses'] = pauses(load(audio))
+    t['pauses'] = pauses(load(template))
+    a['seg_jumps'] = seg_level_jumps(load(audio), a['pauses'])
+    t['seg_jumps'] = seg_level_jumps(load(template), t['pauses'])
+    warp = warp_violence(gen_words_json, words_json) if gen_words_json and words_json else None
 
     checks = [
         ('发尖 F0音区偏差', f"{12 * np.log2(a['f0'] / t['f0']):+.2f}st",
@@ -187,15 +252,29 @@ def compare(audio: str, template: str, words_json: str | None = None,
          abs(a['dur'] - t['dur']) <= t['dur'] * RULES['dur_dev'], f"≤{RULES['dur_dev'] * 100:.0f}%"),
         ('板眼 断裂处数', f"{len(a['breaks'])}处(模板自身口径{len(t['breaks'])})"
          f"{'@' + ','.join(f'{x:.0f}s' for x in a['breaks'][:8]) if a['breaks'] else ''}",
-         len(a['breaks']) <= max(10, len(t['breaks']) * (1 + RULES['break_ratio'])),
-         f"≤max(10,模板+{RULES['break_ratio'] * 100:.0f}%)"),
+         len(a['breaks']) <= RULES['break_abs'],
+         f"≤{RULES['break_abs']}(绝对线;原相对线对连唱模板恒放行)"),
         ('板眼 动态范围', f"{a['dyn']:.1f}dB/模板{t['dyn']:.1f}dB={a['dyn'] / t['dyn']:.2f}",
          a['dyn'] >= t['dyn'] * RULES['dyn_ratio'], f"≥模板{RULES['dyn_ratio'] * 100:.0f}%"),
         ('音质 DNSMOS OVRL', f"{a['dnsmos']['OVRL']:.2f} vs 模板{t['dnsmos']['OVRL']:.2f}"
          f"(差{a['dnsmos']['OVRL'] - t['dnsmos']['OVRL']:+.2f},基件:{dns_base or '成品'})",
          a['dnsmos']['OVRL'] >= t['dnsmos']['OVRL'] - RULES['dnsmos_gap'],
          f"≥模板-{RULES['dnsmos_gap']}"),
+        ('音质 DNSMOS成品底线', f"{a['dnsmos_final']['OVRL']:.2f} vs 模板{t['dnsmos']['OVRL']:.2f}",
+         a['dnsmos_final']['OVRL'] >= max(RULES['dnsmos_final_abs'],
+                                          t['dnsmos']['OVRL'] - RULES['dnsmos_final_gap']),
+         f"≥max({RULES['dnsmos_final_abs']},模板-{RULES['dnsmos_final_gap']})"),
+        ('板眼 气口结构', f"成品{len(a['pauses'])}处/共{sum(d for _, d in a['pauses']):.1f}s"
+         f" vs 模板{len(t['pauses'])}处/共{sum(d for _, d in t['pauses']):.1f}s(-42dB≥80ms)",
+         len(a['pauses']) <= len(t['pauses']) + RULES['pause_margin'],
+         f"≤模板+{RULES['pause_margin']}"),
+        ('电平 段间跳变', f"{a['seg_jumps']}处>3dB(模板自身{t['seg_jumps']})",
+         a['seg_jumps'] <= t['seg_jumps'] + RULES['seg_jump_margin'],
+         f"≤模板+{RULES['seg_jump_margin']}"),
     ]
+    if warp is not None:
+        checks.append(('板眼 字级扭曲暴力度', f"{warp:.1%}(因子<0.67或>1.5)",
+                       warp <= RULES['warp_gate'], f"≤{RULES['warp_gate'] * 100:.0f}%"))
     if words_json:  # 杂音尾音指标(需模板字轴定位尾音窗)
         w = json.load(open(words_json))
         tails = [(x['end'] + 0.06, x['end'] + 0.21) for x in w if x['end'] + 0.21 < len(load(template)) / SR]
@@ -226,6 +305,8 @@ def main():
     ap.add_argument('--words', help='模板字级时间戳 json(板眼句读排除;可选)')
     ap.add_argument('--dns-base', dest='dns_base',
                     help='DNSMOS 基件(微移前中间件;缺省=成品自身)')
+    ap.add_argument('--gen-words', dest='gen_words',
+                    help='生成轴字时间戳 json(字级扭曲暴力度指标;可选)')
     ap.add_argument('--json', dest='json_out', help='机判结果另存 json(SaaS 接口)')
     args = ap.parse_args()
 
@@ -235,7 +316,7 @@ def main():
         print(json.dumps(m, ensure_ascii=False, indent=1, default=str))
         return
 
-    res = compare(args.audio, args.template, args.words, args.dns_base)
+    res = compare(args.audio, args.template, args.words, args.dns_base, args.gen_words)
     ok = report(res)
     if args.json_out:
         slim = {'checks': [{'name': n, 'value': v, 'pass': bool(o), 'rule': r}
