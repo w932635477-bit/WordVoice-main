@@ -460,41 +460,66 @@ def step_e(sprime_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list
                 s, n = ms, mn
         return (n + i - s) / SR44
 
-    pts = [(0.0, 0.0)]
+    pts = [(0.0, 0.0, False)]  # (源x, 目标v, 真气口标记=此点是间隙段的终点)
     for i, (g, t) in enumerate(zip(gen_words, tpl_words)):
         if i == 0:
-            pts.append((remap(g['start'] * scale), t['start']))
-        pts.append((remap(g['end'] * scale), t['end']))
+            pts.append((remap(g['start'] * scale), t['start'], False))
+        pts.append((remap(g['end'] * scale), t['end'], False))
         if i + 1 < len(gen_words):
             t_gap = tpl_words[i + 1]['start'] - t['end']
             mid = t['end'] + t_gap / 2
             # 非真气口间隙已在音频域按预算缩(见上),映射自然;真气口保模板间隙
             g_gap_now = remap(gen_words[i + 1]['start'] * scale) - remap(g['end'] * scale)
-            target = t_gap if is_real_breath(mid) else g_gap_now
-            pts.append((remap(gen_words[i + 1]['start'] * scale), t['end'] + target))
-    pts.append((len(y) / SR44, d_tpl))
+            rb = is_real_breath(mid)
+            pts.append((remap(gen_words[i + 1]['start'] * scale),
+                        t['end'] + (t_gap if rb else g_gap_now), rb))
+    pts.append((len(y) / SR44, d_tpl, False))
     pts.sort()
     mono = []
-    for x, v in pts:
+    for x, v, rb in pts:
         x = max(x, (mono[-1][0] + 0.002) if mono else 0.0)
         v = max(v, (mono[-1][1] + 0.002) if mono else 0.0)
-        mono.append((x, v))
+        mono.append((x, v, rb))
 
     # DurationTier 因子分段常数(边界内缩 2ms 双点放斜率:积分精确,听感连续)。
     # 因子限 ±15%(2026-09-09 定案):63% 字被拉压超±15%=「拉伸压缩过渡感」的直接
     # 载体——节奏贴合职责移交 C 步句级 rate,E 步只做微调不再硬掰;限幅后字终点
     # 会偏离模板点(音质换精确板眼),超限字数在下面打印,持续超限=回 C 步收紧 rate。
     eps = 0.002
+
+    # 赤字补间隙(2026-09-09 方案2):字级限幅 ±15% 吸收不掉的时长赤字(方言纯
+    # 发声比模板短 9.4% 的物理赤字),原由末尾补死静音吃(断裂感);改为按真气口
+    # 间隙目标时长比例分摊进间隙——PSOLA 拉静音无音质损失,字因子不背赤字。实现
+    # =间隙段终点及其后所有 mono 点目标值累计平移(字的目标时长不变只整体后移),
+    # 间隙段因子不钳(拉静音无伤;0.2~5.0 宽界防数值极端),字段照旧 ±15%。
+    pairs = [k for k in range(len(mono) - 1)
+             if mono[k + 1][0] - mono[k][0] >= 2 * eps + 1e-4]  # 有效段(与因子循环同尺)
+    raw = {k: (mono[k + 1][1] - mono[k][1]) / (mono[k + 1][0] - mono[k][0]) for k in pairs}
+    gaps = {k for k in pairs if mono[k + 1][2]}  # 间隙段=终点带真气口标记的段
+    l_now = sum((raw[k] if k in gaps else
+                 min(max(raw[k], 1 - E_FACTOR_MAX), 1 + E_FACTOR_MAX)) *
+                (mono[k + 1][0] - mono[k][0]) for k in pairs)
+    deficit = d_tpl - l_now
+    g_tot = sum(raw[k] * (mono[k + 1][0] - mono[k][0]) for k in gaps)
+    if deficit > 1e-3 and g_tot > 0:  # 超长(负赤字)罕见,末尾裁兜底不分摊
+        sh, acc = [0.0] * len(mono), 0.0
+        for k in range(len(mono) - 1):
+            if k in gaps:
+                acc += deficit * raw[k] * (mono[k + 1][0] - mono[k][0]) / g_tot
+            sh[k + 1] = acc
+        mono = [(x, v + s, rb) for (x, v, rb), s in zip(mono, sh)]
+
     factors = []
     n_over = n_seg = 0
-    for (x0, y0), (x1, y1) in zip(mono, mono[1:]):
-        d = x1 - x0
-        if d < 2 * eps + 1e-4:
-            continue
-        raw = (y1 - y0) / d
-        n_seg += 1
-        n_over += abs(raw - 1) > E_FACTOR_MAX
-        s = float(np.clip(raw, 1 - E_FACTOR_MAX, 1 + E_FACTOR_MAX))
+    for k in pairs:
+        (x0, y0, _), (x1, y1, g1) = mono[k], mono[k + 1]
+        raw_k = (y1 - y0) / (x1 - x0)
+        if g1:  # 间隙段:拉静音无伤,不钳,不计超限统计
+            s = float(np.clip(raw_k, 0.2, 5.0))
+        else:
+            n_seg += 1
+            n_over += abs(raw_k - 1) > E_FACTOR_MAX
+            s = float(np.clip(raw_k, 1 - E_FACTOR_MAX, 1 + E_FACTOR_MAX))
         factors.append((x0 + eps, s))
         factors.append((x1 - eps, s))
     factors.insert(0, (0.0, factors[0][1]))
@@ -532,8 +557,9 @@ def step_e(sprime_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list
         z = z / peak * 0.98
     path = os.path.join(cache, 'aligned.wav')
     sf.write(path, z, SR44)
+    extra = f" 赤字{deficit:.2f}s分摊{len(gaps)}处真气口" if deficit > 1e-3 and g_tot > 0 else ""
     print(f"[E] 板眼移植 {len(z)/SR44:.2f}s 锁模板{d_tpl:.2f}s 因子±15%超限段{n_over}/{n_seg}"
-          f"({n_over / max(n_seg, 1):.0%}——持续>30% 回 C 步收紧句级 rate) → {path}(QC 基件)")
+          f"({n_over / max(n_seg, 1):.0%}——持续>30% 回 C 步收紧句级 rate){extra} → {path}(QC 基件)")
     return path
 
 
