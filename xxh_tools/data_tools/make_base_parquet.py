@@ -47,6 +47,9 @@ def job(utt_list, parquet_file, utt2parquet_file):
 
 
 if __name__ == "__main__":
+    # job() 读模块级全局(utt2wav 等),Linux 默认 fork 继承;Mac 默认 spawn 子进程
+    # 全局为空,NameError 被 apply_async 静默吞(parquet 0 产出)——显式 fork 对齐官方行为
+    multiprocessing.set_start_method('fork', force=True)
     parser = argparse.ArgumentParser()
     parser.add_argument('--num_utts_per_parquet',
                         type=int,
