@@ -18,6 +18,7 @@ SaaS 质检位:管线末端出厂闸门,也可独立 CLI 对任意音频+模板�
 import argparse
 import json
 import os
+import re
 
 import librosa
 import numpy as np
@@ -51,6 +52,16 @@ RULES = {
                               # 拼接未归一类劣化)
     'dnsmos_final_gap': 0.25, # 音质:成品DNSMOS底线(防2.0级崩;机判对听感敏感度有限,纯底线)
     'dnsmos_final_abs': 2.2,
+    # 2026-09-09 机判面板(试金石三件全过:三指标与人耳裁决同向,E 步单步 -1.0 MOS
+    # 精确命中缓存错源根因层,且抓住 DNSMOS 盲区——DNSMOS 给崩坏件 2.84 还超模板)。
+    # CER 有方言噪声底(山东口音 SenseVoice 转写天然错~14%)→ 只用增量不用绝对线;
+    # UTMOS 绝对分不跨风格(模板原声才 2.05)→ 同链路相对比。
+    'cer_step': 0.03,       # 面板:CER 每步增量 ≤3pp(错源事故 E 步 +3.1pp;好链预期 <1pp)
+    'cer_total': 0.05,      # 面板:CER gen→final 总增量 ≤5pp(错源事故 6.2pp)
+    'utmos_step': 0.5,      # 面板:UTMOS 每步跌幅 ≤0.5(错源事故 E 步 -1.0;F 步注入
+                            # jitter 设计内跌~0.35,jitter 与音质指标物理反相关)
+    'timbre_floor': 0.5,    # 面板:换色后音色相似 ≥0.5(未换色~0.14;模板自比 0.92 天花板)
+    'timbre_drop': 0.15,    # 面板:final vs sprime 音色跌幅 ≤0.15(板眼/微移不得丢音色)
 }
 
 
@@ -203,6 +214,132 @@ def dnsmos(y: np.ndarray) -> dict:
             'OVRL': float(np.mean(ovrs)), 'P808': float(np.mean(p808s))}
 
 
+# ---------- 机判面板三件(2026-09-09 试金石通过后接入;全部懒加载,不面板不付费) ----------
+
+def _edit_dist(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[-1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+_asr = None  # (AutoModel, rich_transcription_postprocess)
+
+
+def cer(path: str, ref_text: str) -> float:
+    """SenseVoice 转写 vs 参考文本的 CER。方言噪声底~14%,面板只消费增量口径。"""
+    global _asr
+    if _asr is None:
+        from funasr import AutoModel
+        from funasr.utils.postprocess_utils import rich_transcription_postprocess
+        _asr = (AutoModel(model='iic/SenseVoiceSmall', device='cpu', disable_update=True),
+                rich_transcription_postprocess)
+    res = _asr[0].generate(input=path, cache={}, language='zh', use_itn=True, batch_size_s=60)
+    cjk = lambda s: re.sub(r'[^一-鿿]', '', s)
+    return _edit_dist(cjk(_asr[1](res[0]['text'])), cjk(ref_text)) / max(len(cjk(ref_text)), 1)
+
+
+_um = None  # utmosv2 model
+
+
+def utmos(path: str) -> float:
+    """UTMOSv2 无参考 MOS(本地 fusion_stage3,818MB)。绝对分不跨风格,同链路相对比。
+    multi-spec 分支每次随机取 ~4s 窗(源码 select_random_start,不分 train/valid),
+    单次调用=抽签(实测 71s 文件同文件漂 0.34→1.36);num_repetitions=10 取均值压稳。"""
+    global _um
+    if _um is None:
+        os.environ['HF_ENDPOINT'] = 'https://huggingface.co'  # hf-mirror 实测不可达,直连
+        import utmosv2
+        _um = utmosv2.create_model(device='cpu')  # predict 是 keyword-only:data=/sr=/device=
+    y, sr = sf.read(path, dtype='float32')
+    if y.ndim > 1:
+        y = y.mean(axis=1)
+    return float(_um.predict(data=y, sr=sr, device='cpu', num_repetitions=10))
+
+
+_spk, _spk_ref = None, None  # wespeaker 模型, (ref_path, ref_embedding)
+
+
+def timbre_cos(path: str, ref_path: str) -> float:
+    """WeSpeaker CAM+(20 万小时中文)音色余弦相似 vs 换色目标参考音。"""
+    global _spk, _spk_ref
+    if _spk is None:
+        import wespeaker
+        _spk = wespeaker.load_model('campplus')
+    if _spk_ref is None or _spk_ref[0] != ref_path:
+        _spk_ref = (ref_path, np.asarray(_spk.extract_embedding(ref_path)).ravel())
+    e, r = np.asarray(_spk.extract_embedding(path)).ravel(), _spk_ref[1]
+    return float(np.dot(e, r) / (np.linalg.norm(e) * np.linalg.norm(r) + 1e-9))
+
+
+PANEL_STEPS = {'gen.wav': 'C生成', 'sprime.wav': 'D换色', 'aligned.wav': 'E板眼', 'final.wav': 'F成品'}
+
+
+def panel(cache: str, text_file: str) -> dict:
+    """机判面板:四产物 × 三指标(CER/UTMOS/音色)+ 每步增量 → 劣化层定位。
+    定位即闭环重跑起点(bad_step X → `--from X --to G` 定向重跑,免全链)。
+    ref.wav=音色基准(A 步选窗=换色目标);缺产物测到哪算哪(--to E 时无 final)。"""
+    with open(text_file) as f:
+        ref_text = f.read()
+    ref_wav = os.path.join(cache, 'ref.wav')
+    names = [n for n in PANEL_STEPS if os.path.exists(os.path.join(cache, n))]
+    cer_v = {n: cer(os.path.join(cache, n), ref_text) for n in names}
+    um_v = {n: utmos(os.path.join(cache, n)) for n in names}
+    tc_v = {n: timbre_cos(os.path.join(cache, n), ref_wav) for n in names}
+
+    print('=' * 62)
+    print('机判面板(内容CER / 音质UTMOS / 音色WeSpeaker vs ref)')
+    print('=' * 62)
+    deltas = {}  # (从,到) -> (Δcer_pp, Δutmos);D 步起判音色
+    for i, n in enumerate(names):
+        dc, du, mark = '—', '—', ''
+        if i:
+            p = names[i - 1]
+            dc = f"{(cer_v[n] - cer_v[p]) * 100:+.1f}pp"
+            du = f"{um_v[n] - um_v[p]:+.2f}"
+            deltas[(p, n)] = (cer_v[n] - cer_v[p], um_v[n] - um_v[p])
+            mark = f"  ← 劣化层 {PANEL_STEPS[n][0]}" if (cer_v[n] - cer_v[p]) > RULES['cer_step'] \
+                or (um_v[p] - um_v[n]) > RULES['utmos_step'] else ''
+        print(f"{PANEL_STEPS[n]:<5}{n:<11} CER {cer_v[n]:>5.1%}  UTMOS {um_v[n]:.3f}  "
+              f"音色 {tc_v[n]:.3f}  步增量 {dc}/{du}{mark}")
+
+    checks = [
+        ('面板 CER总增量', f"{(cer_v[names[-1]] - cer_v[names[0]]) * 100:+.1f}pp"
+         f"({names[0]}→{names[-1]})",
+         cer_v[names[-1]] - cer_v[names[0]] <= RULES['cer_total'],
+         f"≤{RULES['cer_total'] * 100:.0f}pp"),
+        ('面板 CER步增量', f"max {max(d[0] for d in deltas.values()) * 100:+.1f}pp"
+         if deltas else '—',
+         all(d[0] <= RULES['cer_step'] for d in deltas.values()) if deltas else True,
+         f"每步≤{RULES['cer_step'] * 100:.0f}pp"),
+        ('面板 UTMOS步跌幅',
+         f"max -{max(-d[1] for d in deltas.values()):.2f}" if deltas else '—',
+         all(-d[1] <= RULES['utmos_step'] for d in deltas.values()) if deltas else True,
+         f"每步跌≤{RULES['utmos_step']}"),
+    ]
+    tc_after = [tc_v[n] for n in names if n != 'gen.wav']
+    checks.append(('面板 换色音色', f"min {min(tc_after):.3f}(gen 未换色 {tc_v[names[0]]:.3f} 供参照)",
+                   min(tc_after) >= RULES['timbre_floor'], f"≥{RULES['timbre_floor']}"))
+    if 'sprime.wav' in tc_v and 'final.wav' in tc_v:
+        checks.append(('面板 音色保持', f"final {tc_v['final.wav']:.3f} vs sprime {tc_v['sprime.wav']:.3f}"
+                       f"({tc_v['final.wav'] - tc_v['sprime.wav']:+.3f})",
+                       tc_v['final.wav'] - tc_v['sprime.wav'] >= -RULES['timbre_drop'],
+                       f"跌幅≤{RULES['timbre_drop']}"))
+    for name, val, ok, rule in checks:
+        print(f"{'✅' if ok else '❌'} {name:<13} {val:<38} 规则:{rule}")
+    bad = [PANEL_STEPS[b][0] for (a, b), d in deltas.items()
+           if d[0] > RULES['cer_step'] or -d[1] > RULES['utmos_step']]
+    ok = all(c[2] for c in checks)
+    if not ok and bad:
+        print(f"定位:劣化层 {'/'.join(sorted(set(bad)))} → 建议 --from {'/'.join(sorted(set(bad)))} --to G 定向重跑")
+    print(f"面板结论:{'PASS' if ok else 'FAIL'}")
+    return {'ok': ok, 'bad_steps': sorted(set(bad)), 'cer': cer_v, 'utmos': um_v, 'timbre': tc_v,
+            'checks': checks}
+
+
 def measure(path: str) -> dict:
     y = load(path)
     f0, hnr = f0_hnr(y)
@@ -300,15 +437,24 @@ def report(res: dict) -> bool:
 
 def main():
     ap = argparse.ArgumentParser(description='声音质量监控(SaaS 质检位)')
-    ap.add_argument('audio', help='待测音频 wav')
+    ap.add_argument('audio', nargs='?', help='待测音频 wav(--panel 模式免)')
     ap.add_argument('--template', help='模板 wav(相对比基准;缺省只出绝对指标)')
     ap.add_argument('--words', help='模板字级时间戳 json(板眼句读排除;可选)')
     ap.add_argument('--dns-base', dest='dns_base',
                     help='DNSMOS 基件(微移前中间件;缺省=成品自身)')
     ap.add_argument('--gen-words', dest='gen_words',
                     help='生成轴字时间戳 json(字级扭曲暴力度指标;可选)')
+    ap.add_argument('--panel', dest='panel_dir',
+                    help='机判面板模式:管线 cache 目录(四产物×三指标+劣化层定位)')
+    ap.add_argument('--ref-text', dest='ref_text', help='CER 参考文本 txt(面板模式必填)')
     ap.add_argument('--json', dest='json_out', help='机判结果另存 json(SaaS 接口)')
     args = ap.parse_args()
+
+    if args.panel_dir:
+        if not args.ref_text:
+            ap.error('--panel 需要 --ref-text')
+        pres = panel(args.panel_dir, args.ref_text)
+        raise SystemExit(0 if pres['ok'] else 1)
 
     if not args.template:
         m = measure(args.audio)

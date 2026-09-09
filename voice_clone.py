@@ -9,8 +9,9 @@
   A 模板资产:双条件选窗(HNR 最高 + F0 音区 ±2st,12s 滑窗)→ 干净参考音 44.1k
   B 字级标注:MMSFA 对齐模板 → tpl_words.json(板眼轴;文本须与音频严格配套)
   C 方言生成+自愈:CV3 分句→裁边+响度归一+可控段间静音拼接;字级暴力段占比
-    评估,C_TRIES 轮重掷留最优(全局偏差>8% 带 speech_rate 校正)——CV3 节奏是骰子,
-    重掷在最便宜的 C 步做,不让 E 步 PSOLA 暴力扭曲兜底
+    评估,C_TRIES 轮选择性重生成(只重掷偏差>6% 句、保留已收敛句)+各句独立
+    speech_rate 校正(节奏控制前移生成端,2026-09-09 定案)——CV3 同参数输出
+    确定性(实测同 md5),rate 是唯一节奏杠杆,重掷=换 rate,保留=省 API
   D 换音色:Seed-VC(源=C 方言版,目标=A 参考音)F0 闭环 semi-tone-shift ≤3 轮(MPS)
   E 板眼移植:PSOLA@44.1k 字级 DurationTier 锁模板 + 气口移植(非真气口间隙音频域
     删样本到 <60ms 连贯——压缩式压间隙 PSOLA 因子~0.14 单步掉 DNSMOS 0.45,消融
@@ -24,6 +25,7 @@
 旧五步已废(2026-09-08 diag6 实测):块式 rubberband 板眼在换色前=断裂 9 处 vs 新序 3 处,
 vocoder 重建会抹掉精细时长结构,板眼必须放换色后;能量峰窗无 F0 条件会选错音区(v1 事故)。
 """
+import hashlib
 import json
 import os
 import re
@@ -53,11 +55,13 @@ F0_GATE_ST = 0.5      # D 步 F0 闭环闸门
 SIGMA_D, TAU, EXC_GAIN = 92e-6, 5e-3, 0.42  # F 步微移/激励(星爷用例标定)
 SEG_GAP = 0.12         # C 步拼接段间静音(可控,替代 CV3 随机首尾静音)
 TRIM_PAD = 0.08        # C 步裁边保留垫
-C_TRIES = 3            # C 步节奏自愈重掷轮数
+C_TRIES = 4            # C 步节奏自愈重掷轮数
 WARP_LO, WARP_HI = 0.67, 1.5   # 字级时长因子暴力界(与 voice_qc.warp_violence 同尺)
 WARP_GATE = 0.32       # 暴力段占比闸门(已批27.3%/崩坏37.7%)
-GAP_COH = 0.055        # E 步非真气口间隙目标(<60ms 人耳连贯阈)
+E_FACTOR_MAX = 0.15    # E 步 PSOLA 因子限幅 ±15%(节奏由 C 步句级 rate 负责,DSP 只微调)
 GAP_KEEP = 0.3         # E 步真气口判定容差(距模板真气口中心)
+GAP_SEARCH = 0.040     # E 步删气口切口精修:能量最小值搜索半径(mer.vin 三步法)
+GAP_XFADE = 0.005      # E 步删气口拼接 crossfade 时长(接缝软过渡消新 click)
 STEPS = 'ABCDEFG'
 
 
@@ -65,6 +69,14 @@ def f0_med(path: str) -> float:
     y, _ = librosa.load(path, sr=SR24)
     snd = parselmouth.Sound(y.astype(np.float64), SR24)
     return call(call(snd, 'To Pitch', 0.01, 75, 500), 'Get mean', 0, 0, 'Hertz')
+
+
+def _md5(path: str) -> str:
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def step_a(tpl_y: np.ndarray, cache: str) -> str:
@@ -175,10 +187,14 @@ def step_c(text: str, api: dict, cache: str, tpl_words: list) -> list:
     """CV3 分句生成→裁边+响度归一+可控段间静音拼接→MMSFA 标注→节奏自愈重掷。
     切分优先级:文本行(数来宝行=自然句界)> 标点 > 100字块兜底。
     实测(2026-09-08):DashScope >150 字整篇调用不可靠,单句 ≤100 字稳定。
-    自愈(2026-09-08 架构修复):CV3 单次节奏是骰子——生成后立即以字级暴力段
-    占比评估贴合度,不合格重掷,C_TRIES 轮留最优(全局时长偏差>8% 时带 speech_rate
-    校正)。重掷在最便宜的 C 步完成,不让 E 步 PSOLA 暴力扭曲兜底(骰子差时
-    实测暴力段 27%→38%、断裂 3→9、听感全面崩坏而九指标全 PASS)。"""
+    句级 rate(2026-09-09 SSML 冒烟定案:节奏控制前移生成端):每轮生成后按句
+    实测偏差独立校正 rates[i]←gen句时长/模板句时长——替代全篇单一 rate。63% 字
+    被拉压超±15% 的根因是 CV3 自由节奏与模板板眼错配,句级校正让生成端先贴一程,
+    E 步 DSP 只做微调不再硬掰。字数映射失配(标点口径等)自动退化全局 rate。
+    选择性重生成(2026-09-09 定案:CV3 同参数确定性输出(实测同 md5),重掷唯一
+    作用=换 rate;词级内联 prosody 标签双向对称变长=不可用,句级 rate 即节奏控制
+    天花板,且服务端钳 [0.5,2.0]):只重生成偏差>6% 句、保留已收敛句,纯省 API。
+    句级偏差 gen 侧用音频域段长(免疫 MMSFA 全文件对齐的静音归属抖动)。"""
     lines = [l.strip() for l in text.split('\n') if l.strip()]
     if len(lines) <= 1:
         lines = [s + t for s, t in re.findall(r'([^。!?;!?;,]*)([。!?;!?;,]?)', text) if s.strip()]
@@ -186,10 +202,24 @@ def step_c(text: str, api: dict, cache: str, tpl_words: list) -> list:
                                          [s[i:i + 100] for i in range(0, len(s), 100)])]
     d_tpl = tpl_words[-1]['end']
     path = os.path.join(cache, 'gen.wav')
-    rate, best = None, None  # best=(violence, gen, words)
+    rates = [1.0] * len(chunks)  # 句级 rate 向量(synth_api 逐 chunk 独立传)
+    # chunk→字序映射(字数对齐 MMSFA 整篇标注;失配退化全局)
+    chars = [len(re.sub(r'\s', '', c)) for c in chunks]
+    bounds = ([0] + list(np.cumsum(chars[:-1]))) if chunks and sum(chars) == len(tpl_words) else None
+    rate, best = None, None  # rate=退化模式全局值;best=(violence, gen, words)
+    keep = [None] * len(chunks)  # 已收敛句的归一段(好句骰子不重掷)
+    over = set(range(len(chunks)))  # 待重掷句(首轮全量)
+    prev = {}  # i -> (本轮生成所用 rate, 本轮实测句级偏差)——在线估计该句响应幂律
     for rnd in range(C_TRIES):
-        pieces = _rms_norm([_trim_edges(synth_api(c, api, speech_rate=rate))
-                            for c in (chunks or [text])])
+        raw = []
+        for i, (c, r) in enumerate(zip(chunks, rates)):
+            if i not in over and keep[i] is not None:
+                raw.append(keep[i])
+            else:
+                raw.append(_trim_edges(synth_api(c, api, speech_rate=(r if r != 1.0 else None))))
+        pieces = _rms_norm(raw)  # 保留段已贴中位,重复归一漂移可忽略
+        for i in over:
+            keep[i] = pieces[i]  # 本轮掷过的句存保留(下轮仍超阈会再进 over)
         if len(pieces) == 1:
             gen = pieces[0]
         else:
@@ -199,20 +229,57 @@ def step_c(text: str, api: dict, cache: str, tpl_words: list) -> list:
         words = step_b(path, text, cache, 'gen')
         v = _word_warp(words, tpl_words)
         dev = len(gen) / SR24 / d_tpl
-        print(f"[C] 轮{rnd + 1}/{C_TRIES} rate={rate or 1.0:.2f} {len(pieces)}段 "
+        adj = 0
+        over = set()
+        if bounds is not None:
+            for i in range(len(chunks)):  # 句级偏差→下轮只重掷超阈句并校正 rate
+                # 双侧纯发声跨度(都不含句间停顿,停顿由 E 步真气口逻辑管):gen=裁边
+                # 段长(拼接位置本循环精确已知,MMSFA 全文件对齐对静音归属不稳定,
+                # 同音频「哼」两次对齐 0.34s/1.22s,词跨度口径抖动 ±0.6s);tpl=首词
+                # 起点→末词终点(含句后气口会把 gen 逼去用语音填模板停顿,句3 实差
+                # -1.5% 被记 -18.8% 卡 rate 地板的实测踩坑)
+                g_dur = len(pieces[i]) / SR24
+                e_idx = min(bounds[i] + chars[i] - 1, len(tpl_words) - 1)
+                t_dur = tpl_words[e_idx]['end'] - tpl_words[bounds[i]]['start']
+                if t_dur > 0.1 and g_dur > 0.1:
+                    d_i = g_dur / t_dur
+                    if abs(d_i - 1) > 0.06:
+                        # rate 校正指数(响应幂律反解):CV3 同参数确定性输出(实测同
+                        # md5)无骰子,rate 是唯一节奏杠杆;响应幂律逐句异构(7字短句
+                        # 实测 p≈0.55 慢方向压缩,11字长句近严格 p≈1,全局激进指数 1.8
+                        # 冷启动把长句打飞 +52% 且污染后续 Newton 估计)——冷启动温和
+                        # 乘性 d^1(实测 31/37 句 2-3 轮收敛),轮2起用该句两轮
+                        # (rate,dev) 实测幂律 Newton 反解一步到位
+                        if i in prev and prev[i][0] > 0 and prev[i][0] != rates[i]:
+                            p_i = np.log(prev[i][1] / d_i) / np.log(rates[i] / prev[i][0])
+                            exp = 1.0 / p_i if 0.3 < p_i < 3.0 else 1.0
+                        else:
+                            exp = 1.0
+                        prev[i] = (rates[i], d_i)
+                        new_r = round(min(2.0, max(0.5, rates[i] * d_i ** exp)), 2)
+                        if new_r != rates[i]:
+                            rates[i] = new_r
+                            over.add(i)  # rate 变了才重掷(rate 不变+CV3 确定性=重掷纯烧 API)
+                        adj += 1
+        else:
+            over = set(range(len(chunks)))  # 失配退化:算不了句级偏差,全量重掷
+            if abs(dev - 1) > 0.08:
+                rate = round(min(2.0, max(0.5, (rate or 1.0) * dev)), 2)  # gen 偏长→下轮提速
+        span = f"rate[{min(rates):.2f}-{max(rates):.2f}]余超阈{adj}句" if bounds else f"rate={rate or 1.0:.2f}"
+        print(f"[C] 轮{rnd + 1}/{C_TRIES} {span} {len(pieces)}段 "
               f"{len(gen) / SR24:.1f}s(模板{d_tpl:.1f}×{dev:.2f}) 字级暴力段占比{v:.1%}", flush=True)
-        if best is None or v < best[0]:
-            best = (v, gen, words)
-        if v <= WARP_GATE:
-            break
-        if abs(dev - 1) > 0.08:
-            rate = round(min(2.0, max(0.5, (rate or 1.0) * dev)), 2)  # gen 偏长→下轮提速
+        # best 口径:句级超阈数优先(直指 E 步因子超限段——v 的 ±50% 尺度对句级
+        # 偏差欠敏感,句1过冲+52% 那轮 v 反而最优的实测踩坑),v 平决
+        if best is None or (adj, v) < best[0]:
+            best = ((adj, v), gen, words)
+        if v <= WARP_GATE and adj == 0:
+            break  # 达标且句级全收敛才停(仅达标就停=校正 rates 永远轮空转,轮1实测踩坑)
     if best[2] is not words:  # 留最优:末轮非最优则回写落盘
         sf.write(path, best[1], SR24)
         with open(os.path.join(cache, 'gen_words.json'), 'w') as f:
             json.dump(best[2], f, ensure_ascii=False, indent=1)
-        print(f"[C] 回写最优轮:暴力段占比{best[0]:.1%}")
-    print(f"[C] 定稿 → {path} {len(best[1]) / SR24:.2f}s 暴力段占比{best[0]:.1%}")
+        print(f"[C] 回写最优轮:超阈{best[0][0]}句 暴力段占比{best[0][1]:.1%}")
+    print(f"[C] 定稿 → {path} {len(best[1]) / SR24:.2f}s 超阈{best[0][0]}句 暴力段占比{best[0][1]:.1%}")
     return best[2]
 
 
@@ -222,15 +289,22 @@ def step_d(gen_path: str, ref_path: str, tpl_f0: float, cache: str, cpu: bool) -
     env = {**os.environ, 'SEEDVC_CPU': '1'} if cpu else os.environ
     # 子进程 cwd=SEEDVC_DIR,source/target/output 必须绝对路径
     gen_path, ref_path = os.path.abspath(gen_path), os.path.abspath(ref_path)
+    gen_md5 = _md5(gen_path)  # 换色缓存键=源 gen 指纹(2026-09-09 事故:旧换色+新标注
+    # 错源 13% → E 步 PSOLA 任意拉伸 → 清晰度崩坏而 DNSMOS 全盲;缓存必须绑定源)
     shift = 0
     wav = ''
     for rnd in range(3):
         out_dir = os.path.abspath(os.path.join(cache, f'seedvc_s{shift}'))
         os.makedirs(out_dir, exist_ok=True)
         wavs = [f for f in os.listdir(out_dir) if f.endswith('.wav')]
-        if wavs:
-            wav = os.path.join(out_dir, wavs[0])  # 断点续跑:该轮已换色
-        else:
+        fp = os.path.join(out_dir, '.src_md5')
+        if wavs and os.path.exists(fp) and open(fp).read() == gen_md5:
+            wav = os.path.join(out_dir, wavs[0])  # 断点续跑:该轮已换色且源匹配
+        elif wavs:
+            for f in os.listdir(out_dir):  # 源已变:旧换色产物作废
+                os.remove(os.path.join(out_dir, f))
+            wavs = []
+        if not wavs:
             print(f"[D] 轮{rnd+1} shift={shift:+d} 换色中(MPS 约{os.path.getsize(gen_path)/SR24/24000*2.3:.0f}分钟)…", flush=True)
             subprocess.run([SEEDVC_PY, 'inference.py', '--source', gen_path, '--target', ref_path,
                             '--output', out_dir, '--diffusion-steps', '50',
@@ -238,6 +312,8 @@ def step_d(gen_path: str, ref_path: str, tpl_f0: float, cache: str, cpu: bool) -
                             '--semi-tone-shift', str(shift)],
                            cwd=SEEDVC_DIR, check=True, env=env)
             wav = os.path.join(out_dir, next(f for f in sorted(os.listdir(out_dir)) if f.endswith('.wav')))
+            with open(fp, 'w') as f:
+                f.write(gen_md5)
         delta = 12 * np.log2(f0_med(wav) / tpl_f0)
         print(f"[D] 轮{rnd+1} shift={shift:+d} → ΔF0={delta:+.2f}st", flush=True)
         if abs(delta) <= F0_GATE_ST:
@@ -248,8 +324,64 @@ def step_d(gen_path: str, ref_path: str, tpl_f0: float, cache: str, cpu: bool) -
     y, _ = librosa.load(wav, sr=SR44)
     path = os.path.join(cache, 'sprime.wav')
     sf.write(path, y, SR44)
+    with open(os.path.join(cache, 'sprime.src.json'), 'w') as f:
+        json.dump({'gen_md5': gen_md5}, f)  # E/main 消费:换色缓存绑定源 gen
     print(f"[S'] 换色版定稿 shift={shift:+d} → {path}")
     return path
+
+
+def _refined_gap_cut(y: np.ndarray, wins: list) -> tuple:
+    """删气口切口三步精修(mer.vin 法,2026-09-09 DSP 深挖实测定案):
+    ①删窗中心在 ±GAP_SEARCH 内以 10ms RMS 帧搜能量最小值(标注间隙≠真静点);
+    ②两沿吸附最近过零点(消新 click);③邻字钳位——搜索永不出间隙,只可能更好
+    不可能更坏。拼接用 GAP_XFADE 线性 crossfade。断口连续→后续 PSOLA 基音标注
+    稳:删气口 -0.30 分解为 纯删-0.14 + 断口×PSOLA 交互-0.16,精修压交互,
+    管线形态实测 2.839→2.920(+0.08 DNSMOS),裸域打平(测删法必须测过 PSOLA)。
+    返回(拼接音频, [(原段起,新段起)] 映射)——crossfade 每接缝吃掉 xf 样本,
+    时间轴须按拼接实况重映射(step_e remap 消费)。"""
+    hop = int(0.01 * SR44)
+    rms = librosa.feature.rms(y=y, frame_length=int(0.02 * SR44), hop_length=hop)[0]
+    search, xf = int(GAP_SEARCH * SR44), int(GAP_XFADE * SR44)
+
+    def zc_before(k: int, lo: int) -> int:
+        while k > lo and not (y[k - 1] <= 0 >= y[k] or y[k - 1] >= 0 <= y[k]):
+            k -= 1
+        return k
+
+    def zc_after(k: int, hi: int) -> int:
+        while k < hi - 1 and not (y[k] <= 0 >= y[k + 1] or y[k] >= 0 <= y[k + 1]):
+            k += 1
+        return k
+
+    pieces, starts, pos = [], [], 0
+    for a, b, lo, hi in wins:
+        w = b - a
+        c = (a + b) // 2
+        f0, f1 = max(0, (c - search) // hop), min(len(rms), (c + search) // hop)
+        if f1 > f0:
+            c = (f0 + int(np.argmin(rms[f0:f1]))) * hop
+        a2 = zc_before(max(lo + 1, c - w // 2), lo)          # 钳位:永不出间隙
+        b2 = zc_after(min(hi - 1, c + w - w // 2), hi)
+        if b2 <= a2:
+            a2, b2 = a, b  # 间隙过窄精修失效,退回原切口
+        starts.append(pos)
+        pieces.append(y[pos:a2])
+        pos = b2
+    starts.append(pos)
+    pieces.append(y[pos:])
+
+    out, maps = pieces[0], [(0, 0)]
+    for i in range(1, len(pieces)):
+        if len(out) >= xf and len(pieces[i]) >= xf:
+            t = np.linspace(0, 1, xf, dtype=np.float32)
+            n0 = len(out) - xf
+            out = np.concatenate([out[:-xf], out[-xf:] * (1 - t) + pieces[i][:xf] * t,
+                                  pieces[i][xf:]])
+        else:
+            n0 = len(out)
+            out = np.concatenate([out, pieces[i]])
+        maps.append((starts[i], n0))
+    return out.astype(np.float32), maps
 
 
 def step_e(sprime_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, cache: str) -> str:
@@ -258,9 +390,12 @@ def step_e(sprime_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list
 
     气口移植(2026-09-08 架构修复):标注间隙≠听感间隙——模板字间拖腔/伴奏让
     标注间隙里有声(人耳听连贯),gen 的句读停顿映射进去=同时长真空=一顿一顿。
-    修复:非模板真气口位置的间隙在音频域删样本到 GAP_COH(<60ms 连贯阈)——消融
-    实测 PSOLA 压缩式压间隙(因子~0.14)单步掉 DNSMOS 0.45/BAK 0.6,删样本零重采;
-    真气口 ±GAP_KEEP 内保模板间隙。省下的时值让给相邻字。
+    修复:非模板真气口位置的静音(音频域检测,-42dB/80ms 与 G 闸门同尺,免疫
+    MMSFA 标注噪声)按预算删样本——预算=S' 总长−模板长,等比例分配到各停顿(长
+    停顿多删):删后 PSOLA 全局因子≈0 只做字级微调。v2 一刀切删 8.5s 教训:须拉
+    +8.8% 且局部超±15% 限幅,末尾补零死静音+断裂 9→14;逐处「模板间隙配额」也不
+    可行(探针实测:字级线性映射把停顿摊进模板字内,38 窗 30 个配额 0,总删量仍
+    7.4s)。真气口 ±GAP_KEEP 内保模板间隙。省下的时值让给相邻字。
 
     包络移植:模板 RMS 先中值滤波(0.31s)去竹板打击瞬态(消融实测瞬态被 ratio
     抬进成品,包络损耗 -0.39→-0.23);成品 -36dB 下帧不抬升(静音门控,防假拖腔)。"""
@@ -274,19 +409,56 @@ def step_e(sprime_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list
     def is_real_breath(mid: float) -> bool:
         return any(abs(mid - b) < GAP_KEEP for b in breath)
 
-    # 非真气口间隙删样本(中段对称删,留首尾各 GAP_COH/2;切口落在 C 步静音垫内)
-    keep = np.ones(len(y), dtype=bool)
-    for i in range(len(gen_words) - 1):
-        gs, ge = gen_words[i]['end'] * scale, gen_words[i + 1]['start'] * scale
-        g_gap = ge - gs
-        mid = tpl_words[i]['end'] + (tpl_words[i + 1]['start'] - tpl_words[i]['end']) / 2
-        if g_gap > GAP_COH and not (g_gap < 0.1 or is_real_breath(mid)):
-            cut = int((g_gap - GAP_COH) / 2 * SR44)
-            c = int((gs + g_gap / 2) * SR44)
-            keep[max(0, c - cut // 2):min(len(y), c + cut - cut // 2)] = False
-    y = y[keep]
-    cum = np.cumsum(~keep)  # gen 轴时间 → 删减后轴(PSOLA 输入时间)
-    remap = lambda t: (int(t * SR44) - cum[min(int(t * SR44), len(cum) - 1)]) / SR44
+    # 非真气口静音删样本:音频域静音检测驱动(2026-09-09 定案,替代 MMSFA 标注
+    # 间隙驱动——全文件对齐噪声让真静音被标成语音而漏删,G 实测气口 43 处 vs 模板
+    # 11 超线;检测口径与 G 闸门气口结构同尺 -42dB/80ms)。删量按预算等比例分配
+    # (见上 docstring);切口过三步精修(能量最小值定心→过零吸附→crossfade)
+    gedges = np.array([w['start'] for w in gen_words] + [gen_words[-1]['end']])
+
+    def tpl_axis(t: float) -> float:
+        """S' 轴时间 → 模板轴时间(字级线性查表;静音中心的真气口判定用,
+        间隙处 f 出 [0,1] 线性外插,GAP_KEEP 容差 0.3s 内误差可忽略)"""
+        tg = t / scale
+        j = max(0, min(int(np.searchsorted(gedges, tg, 'right')) - 1, len(gen_words) - 1))
+        f = (tg - gen_words[j]['start']) / max(gen_words[j]['end'] - gen_words[j]['start'], 1e-3)
+        return tpl_words[j]['start'] + f * (tpl_words[j]['end'] - tpl_words[j]['start'])
+
+    hop_g = int(0.025 * SR44)
+    rms_g = librosa.feature.rms(y=y, frame_length=int(0.05 * SR44), hop_length=hop_g)[0]
+    sil = 20 * np.log10(rms_g + 1e-9) < -42.0
+    sil_segs = []  # (t0,t1) 非真气口静音段
+    i = 0
+    while i < len(sil):
+        if sil[i]:
+            j = i
+            while j < len(sil) and sil[j]:
+                j += 1
+            t0, t1 = i * 0.025, j * 0.025
+            if (t1 - t0) >= 0.08 and not is_real_breath(tpl_axis((t0 + t1) / 2)):
+                sil_segs.append((t0, t1))
+            i = j
+        else:
+            i += 1
+    budget = max(0.0, len(y) / SR44 - d_tpl)  # 删量预算=超出模板的量
+    g_tot = sum(t1 - t0 for t0, t1 in sil_segs)
+    wins = []  # (删窗 a,b, 静音钳位 lo,hi)样本坐标
+    for t0, t1 in sil_segs:
+        cut = int((t1 - t0) * (budget / g_tot) * SR44) if g_tot > 0 else 0
+        if cut <= 0:
+            continue
+        c = int((t0 + t1) / 2 * SR44)
+        wins.append((max(0, c - cut // 2), min(len(y), c + cut - cut // 2),
+                     max(0, int(t0 * SR44)), min(len(y), int(t1 * SR44))))
+    n_before = len(y)
+    y, maps = _refined_gap_cut(y, wins)
+
+    def remap(t):  # gen 轴时间 → 删减后轴(PSOLA 输入时间;crossfade 接缝吃样,按 maps 精确)
+        i = min(int(t * SR44), n_before - 1)
+        s = n = 0
+        for ms, mn in maps:
+            if ms <= i:
+                s, n = ms, mn
+        return (n + i - s) / SR44
 
     pts = [(0.0, 0.0)]
     for i, (g, t) in enumerate(zip(gen_words, tpl_words)):
@@ -296,7 +468,7 @@ def step_e(sprime_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list
         if i + 1 < len(gen_words):
             t_gap = tpl_words[i + 1]['start'] - t['end']
             mid = t['end'] + t_gap / 2
-            # 非真气口间隙已在音频域删到 GAP_COH,映射自然;真气口保模板间隙
+            # 非真气口间隙已在音频域按预算缩(见上),映射自然;真气口保模板间隙
             g_gap_now = remap(gen_words[i + 1]['start'] * scale) - remap(g['end'] * scale)
             target = t_gap if is_real_breath(mid) else g_gap_now
             pts.append((remap(gen_words[i + 1]['start'] * scale), t['end'] + target))
@@ -308,14 +480,21 @@ def step_e(sprime_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list
         v = max(v, (mono[-1][1] + 0.002) if mono else 0.0)
         mono.append((x, v))
 
-    # DurationTier 因子分段常数(边界内缩 2ms 双点放斜率:积分精确,听感连续)
+    # DurationTier 因子分段常数(边界内缩 2ms 双点放斜率:积分精确,听感连续)。
+    # 因子限 ±15%(2026-09-09 定案):63% 字被拉压超±15%=「拉伸压缩过渡感」的直接
+    # 载体——节奏贴合职责移交 C 步句级 rate,E 步只做微调不再硬掰;限幅后字终点
+    # 会偏离模板点(音质换精确板眼),超限字数在下面打印,持续超限=回 C 步收紧 rate。
     eps = 0.002
     factors = []
+    n_over = n_seg = 0
     for (x0, y0), (x1, y1) in zip(mono, mono[1:]):
         d = x1 - x0
         if d < 2 * eps + 1e-4:
             continue
-        s = max(0.1, min(4.0, (y1 - y0) / d))
+        raw = (y1 - y0) / d
+        n_seg += 1
+        n_over += abs(raw - 1) > E_FACTOR_MAX
+        s = float(np.clip(raw, 1 - E_FACTOR_MAX, 1 + E_FACTOR_MAX))
         factors.append((x0 + eps, s))
         factors.append((x1 - eps, s))
     factors.insert(0, (0.0, factors[0][1]))
@@ -353,7 +532,8 @@ def step_e(sprime_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list
         z = z / peak * 0.98
     path = os.path.join(cache, 'aligned.wav')
     sf.write(path, z, SR44)
-    print(f"[E] 板眼移植 {len(z)/SR44:.2f}s 锁模板{d_tpl:.2f}s → {path}(QC 基件)")
+    print(f"[E] 板眼移植 {len(z)/SR44:.2f}s 锁模板{d_tpl:.2f}s 因子±15%超限段{n_over}/{n_seg}"
+          f"({n_over / max(n_seg, 1):.0%}——持续>30% 回 C 步收紧句级 rate) → {path}(QC 基件)")
     return path
 
 
@@ -412,17 +592,23 @@ def step_f(src: str, dst: str, shift: int = 0, template: str | None = None) -> s
 
 
 def step_g(final_path: str, template_wav: str, tpl_words_path: str, dns_base: str,
-           gen_words_path: str, cache: str) -> bool:
+           gen_words_path: str, cache: str, text_file: str) -> bool:
     """voice_qc 闸门(2026-09-08 重构:原九指标对断裂/扭曲/气口/段间电平四维全盲,
     9/9 PASS 与人耳崩坏并存):断裂绝对线+字级扭曲暴力度+气口结构+段间电平+
-    DNSMOS 成品底线。PASS 出厂,FAIL 拒出厂(报告落盘,SaaS 接口读 json)。"""
+    DNSMOS 成品底线。PASS 出厂,FAIL 拒出厂(报告落盘,SaaS 接口读 json)。
+    2026-09-09 接机判面板(试金石三件):四产物×三指标每步增量定位劣化层,
+    面板 FAIL=拒出厂,定位层=闭环定向重跑起点。"""
     import voice_qc
     res = voice_qc.compare(final_path, template_wav, tpl_words_path, dns_base=dns_base,
                            gen_words_json=gen_words_path)
     ok = voice_qc.report(res)
+    pres = voice_qc.panel(cache, text_file)
+    ok = ok and pres['ok']
     with open(os.path.join(cache, 'qc_report.json'), 'w') as f:
         json.dump({'checks': [{'name': n, 'value': v, 'pass': bool(o), 'rule': r}
                               for n, v, o, r in res['checks']],
+                   'panel': {'ok': pres['ok'], 'bad_steps': pres['bad_steps'],
+                             'cer': pres['cer'], 'utmos': pres['utmos'], 'timbre': pres['timbre']},
                    'verdict': 'PASS' if ok else 'FAIL'}, f, ensure_ascii=False, indent=1)
     print(f"[G] {'PASS 可出厂' if ok else 'FAIL 拒出厂'} 报告 → {cache}/qc_report.json")
     return ok
@@ -468,6 +654,14 @@ def main():
         sys.exit('方言版缺失:先跑 C 步')
 
     sprime = cached('sprime.wav')
+    if sprime:  # 换色缓存必须绑定当前 gen(错源→E 步任意拉伸,2026-09-09 事故)
+        try:
+            src_md5 = json.load(open(os.path.join(cache, 'sprime.src.json')))['gen_md5']
+        except (OSError, KeyError, json.JSONDecodeError):
+            src_md5 = None
+        if src_md5 != _md5(cached('gen.wav')):
+            print('[D] 换色缓存与当前 gen 错源,作废重跑')
+            sprime = None
     if run('D') and not sprime:
         sprime = step_d(cached('gen.wav'), ref_path, f0_med(template_wav), cache, cpu)
     if not sprime:
@@ -488,7 +682,7 @@ def main():
 
     if run('G'):
         ok = step_g(final, template_wav, cached('tpl_words.json'), aligned,
-                    cached('gen_words.json'), cache)
+                    cached('gen_words.json'), cache, text_file)
         print(f"[完成] {'出厂:' + final if ok else '拒出厂,报告见上'}")
         sys.exit(0 if ok else 1)
     print(f"[完成] 至 {step_to} 步,产物在 {cache}/")
