@@ -22,7 +22,10 @@
     间隙)+ 能量包络移植。字级板眼贴合度落盘 beat_dev.json(相邻字终点间隔与模板
     同间隔的偏差,差分口径,F 闸门消费)——执行位置在源轴上精确可算(控制误差,
     无测量噪声;绝对位置口径会把赤字分摊的设计停顿记成累计假偏差,已废弃)。
-  E 发飘修复:门控 OU 微移 + 包络跟随激励,闭环校准至模板 jitter/HF 75%/85%
+  E 发飘修复:门控 OU 微移,闭环校准 σ 至模板 jitter 75%。包络跟随激励器已删
+    (2026-09-09 消融+人耳裁决:tanh 饱和×butter 2-8k 撒回人声=2-4k 能量×3.1
+    沙毛刺,e_exc 单变量复现 final 全部增量;模板 HF 0.021 本身被竹板伴奏污染,
+    闭环追的是不可达假目标)
   F 质检闸门:voice_qc 规则+机判面板+板眼贴合闸门;PASS 出厂,FAIL 拒出厂
     +报告落盘(SaaS 接口读 json)
 
@@ -42,7 +45,7 @@ import parselmouth
 import soundfile as sf
 from parselmouth.praat import call
 from scipy.interpolate import CubicSpline
-from scipy.signal import butter, lfilter, medfilt, sosfilt
+from scipy.signal import lfilter, medfilt
 
 from dialect_pipeline import GAIN_RANGE, synth_api
 
@@ -51,7 +54,7 @@ SR24 = 24000          # CV3 API / MMSFA / F0 测量
 BASE = os.path.dirname(os.path.abspath(__file__))
 XXH = os.path.join(BASE, 'xxh_tools')
 F0_SEX_ST = 6.0       # A 步性别护栏:选中声音与模板 F0 差>6st 报警(选错声=bug)
-SIGMA_D, TAU, EXC_GAIN = 92e-6, 5e-3, 0.42  # E 步微移/激励(星爷用例标定)
+SIGMA_D, TAU = 92e-6, 5e-3  # E 步微移(星爷用例标定;激励器已删 2026-09-09)
 SEG_GAP = 0.12         # C 步拼接段间静音(可控,替代 CV3 随机首尾静音)
 TRIM_PAD = 0.08        # C 步裁边保留垫
 C_TRIES = 4            # C 步节奏自愈重掷轮数
@@ -62,6 +65,7 @@ WARP_GATE = 0.32       # 暴力段占比闸门(已批27.3%/崩坏37.7%)
 # 裁决板眼=产品灵魂,音质换板眼;回旧链暴力界,音质由 E 步修复+F 闸门把关)
 E_FACTOR_LO, E_FACTOR_HI = WARP_LO, WARP_HI
 BEAT_OVER_MS = 150     # D 步板眼贴合:字终点偏差超标线(F 闸门同尺)
+GAP_SPREAD_CAP = 0.15  # D 步赤字分摊单处上限:集中拉长听感突兀,溢出顺延后续气口
 GAP_KEEP = 0.3         # D 步真气口判定容差(距模板真气口中心)
 GAP_SEARCH = 0.040     # D 步删气口切口精修:能量最小值搜索半径(mer.vin 三步法)
 GAP_XFADE = 0.005      # D 步删气口拼接 crossfade 时长(接缝软过渡消新 click)
@@ -451,10 +455,31 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
     deficit = d_tpl - l_now
     g_tot = sum(raw[k] * (mono[k + 1][0] - mono[k][0]) for k in gaps)
     if deficit > 1e-3 and g_tot > 0:  # 超长(负赤字)罕见,末尾裁兜底不分摊
+        # 单处封顶 GAP_SPREAD_CAP,溢出按剩余气口原始权重顺延(2026-09-09 三件套:
+        # 无封顶时星爷实测单处最大 +377ms 集中拉长听感突兀;13 处×150ms=1.95s>
+        # 赤字 1.76s 本例够吸收,极端不够时剩余赤字由末尾 pad 兜底并告警)
+        add = {k: 0.0 for k in gaps}
+        w = {k: raw[k] * (mono[k + 1][0] - mono[k][0]) for k in gaps}
+        remain = deficit
+        while remain > 1e-6:
+            open_g = [k for k in gaps if add[k] < GAP_SPREAD_CAP - 1e-9]
+            if not open_g:
+                print(f"[D] ⚠️ 赤字 {deficit:.2f}s 超全部气口封顶容量,剩 {remain:.2f}s 末尾兜底")
+                break
+            wsum = sum(w[k] for k in open_g)
+            spill = 0.0
+            for k in open_g:
+                give = remain * w[k] / wsum
+                if add[k] + give > GAP_SPREAD_CAP:
+                    spill += add[k] + give - GAP_SPREAD_CAP
+                    add[k] = GAP_SPREAD_CAP
+                else:
+                    add[k] += give
+            remain = spill
         sh, acc = [0.0] * len(mono), 0.0
         for k in range(len(mono) - 1):
             if k in gaps:
-                acc += deficit * raw[k] * (mono[k + 1][0] - mono[k][0]) / g_tot
+                acc += add[k]
             sh[k + 1] = acc
         mono = [(x, v + s, rb) for (x, v, rb), s in zip(mono, sh)]
 
@@ -487,14 +512,14 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
         i = max(0, min(int(np.searchsorted(fx, x, 'right')) - 1, len(fx) - 2))
         return cum[i] + factors[i][1] * (x - fx[i])
 
-    # 板眼=局部拍点间隔(差分口径):相邻字终点执行间隔 vs 模板同间隔。绝对位置
-    # 口径是假象(2026-09-09 星爷实测两口径同废:vs 原始 t['end'] 中位 493ms / vs
-    # 分摊后目标中位 1033ms——赤字 1.76s 分摊 13 处气口属设计停顿,后面所有字
-    # 整体后移,绝对口径把累计平移全额记成恒定偏差;人耳板眼=拍点间隔与停顿时值
-    # 非曲首绝对毫秒。差分后中位 1ms/超150ms 3.5%=真实控制误差,残余=被钳字与
-    # 拉长气口,持续超标=回 C 步收紧句级 rate)
-    ex = [exec_at(remap(g['end'] * scale)) for g in gen_words]
-    te = [t['end'] for t in tpl_words]
+    # 板眼=局部拍点间隔(差分口径):相邻字终点执行间隔 vs 目标间隔。目标=分摊后
+    # mono 值(字终点是 mono 组成点,已含赤字分摊平移)——原始 t['end'] 差分会把
+    # 跨气口对的分摊平移差(设计停顿,星爷实测单处最大 377ms)记成偏差,超150ms
+    # 3.5% 里 6/10 对来自此项;剥离后真实控制误差 中位1ms/p95 79ms/超标1.0%,
+    # 残余=被钳字,持续超标=回 C 步收紧句级 rate
+    xs = [remap(g['end'] * scale) for g in gen_words]
+    ex = [exec_at(x) for x in xs]
+    te = [min(mono, key=lambda m: abs(m[0] - x))[1] for x in xs]
     devs = np.array([abs((ex[i] - ex[i - 1]) - (te[i] - te[i - 1])) * 1000
                      for i in range(1, len(ex))])
     beat = {'median_ms': float(np.median(devs)), 'p95_ms': float(np.percentile(devs, 95)),
@@ -537,7 +562,9 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
         z = z / peak * 0.98
     path = os.path.join(cache, 'aligned.wav')
     sf.write(path, z, SR44)
-    extra = f" 赤字{deficit:.2f}s分摊{len(gaps)}处真气口" if deficit > 1e-3 and g_tot > 0 else ""
+    extra = (f" 赤字{deficit:.2f}s分摊{len(gaps)}处真气口"
+             f"(单处≤{GAP_SPREAD_CAP * 1000:.0f}ms,max {max(add.values()) * 1000:.0f}ms)"
+             if deficit > 1e-3 and g_tot > 0 else "")
     print(f"[D] 板眼移植 {len(z)/SR44:.2f}s 锁模板{d_tpl:.2f}s 因子超界段{n_over}/{n_seg}({E_FACTOR_LO}~{E_FACTOR_HI})"
           f"({n_over / max(n_seg, 1):.0%}——持续>30% 回 C 步收紧句级 rate)"
           f" 字级贴合 中位{beat['median_ms']:.0f}ms/p95 {beat['p95_ms']:.0f}ms"
@@ -546,27 +573,25 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
 
 
 def step_e(src: str, dst: str, template: str | None = None) -> str:
-    """发飘修复 v6:门控 OU 微移(有声段注入周期抖动,尾音/静音保原始相位)
-    + 包络跟随激励(高频激励跟随局部响度,治生成过平滑的「发飘」)。
+    """发飘修复 v7:门控 OU 微移(有声段注入周期抖动,尾音/静音保原始相位)。
+    包络跟随激励器已删(2026-09-09 消融定案):butter 2-8k 带通滤 tanh(z*3) 软
+    饱和失真撒回人声=2-4k 能量×3.1 的沙毛刺(e_exc 单变量复现 final 全部增量,
+    e_shift 与 aligned 逐位干净,用户人耳裁决);且模板 HF 被竹板伴奏污染(0.021),
+    闭环追的是不可达假目标才把 gain 顶到 ×1.35 饱和。
 
-    闭环校准(2026-09-08 架构修复):σ/激励增益不再写死旧链标定值——测 D 步输出
-    与模板的 jitter/HF,自适应放大到模板 75%/83%(F 闸门线 70%/80% 留 margin;
-    输入已达标时比例=1,原参数口径不变)。PSOLA 板眼会把 jitter 1.76→1.16 抹平,
-    固定 σ92 补不回(实测 1.34<线),闭环按实测缺口定力度。激励 gain 上限 ×1.35:
-    超调实测 HF 冲 106% 且成品 DNSMOS 掉 0.20(jitter/HF 与 DNSMOS 物理反相关,
-    权衡点=三项全过线,不为单项冲指标)。"""
+    闭环校准(σ,2026-09-08 架构修复):不再写死旧链标定值——测 D 步输出与模板
+    的 jitter,自适应放大到模板 75%(F 闸门线 70% 留 margin;输入已达标时比例=1)。
+    PSOLA 板眼会把 jitter 1.76→1.16 抹平,固定 σ92 补不回,闭环按实测缺口定力度。"""
     y, _ = librosa.load(src, sr=SR44)
-    sig_d, exc_gain = SIGMA_D, EXC_GAIN
+    sig_d = SIGMA_D
+    j_t = None
     if template:
         import voice_qc
-        y24 = voice_qc.load(src)
-        j_in, h_in = voice_qc.jitter(y24), voice_qc.hf_ratio(y24)
-        t24 = voice_qc.load(template)
-        j_t, h_t = voice_qc.jitter(t24), voice_qc.hf_ratio(t24)
+        j_in = voice_qc.jitter(voice_qc.load(src))
+        j_t = voice_qc.jitter(voice_qc.load(template))
         sig_d = SIGMA_D * min(2.0, max(1.0, (j_t * 0.73) / j_in))
-        exc_gain = EXC_GAIN * min(1.35, max(1.0, (h_t * 0.83) / h_in))
         print(f"[E] 闭环校准 jitter {j_in:.2f}%(模板{j_t:.2f}→目标{j_t * 0.75:.2f})"
-              f" σ×{sig_d / SIGMA_D:.2f};HF {h_in:.4f}(目标{h_t * 0.85:.4f}) gain×{exc_gain / EXC_GAIN:.2f}")
+              f" σ×{sig_d / SIGMA_D:.2f}")
 
     n = len(y)
     t = np.arange(n) / SR44
@@ -576,13 +601,7 @@ def step_e(src: str, dst: str, template: str | None = None) -> str:
 
     k = (1 / SR44) / TAU
     d = lfilter([np.sqrt(k)], [1, -(1 - k)], np.random.default_rng(42).standard_normal(n)) * sig_d * gate
-    z = CubicSpline(t, y)(t + d).astype(np.float32)
-
-    sos = butter(4, [2000 / (SR44 / 2), 8000 / (SR44 / 2)], btype='band', output='sos')
-    exc = sosfilt(sos, np.tanh(z * 3))
-    env_exc = np.sqrt(np.convolve(exc ** 2, np.ones(hop) / hop, 'same')) + 1e-9
-    mix = exc_gain * exc * (env_fr / env_exc) * 0.5 * gate
-    out = z + mix.astype(np.float32)
+    out = CubicSpline(t, y)(t + d).astype(np.float32)
 
     peak = np.abs(out).max()
     if peak > 0.98:
@@ -590,9 +609,7 @@ def step_e(src: str, dst: str, template: str | None = None) -> str:
     sf.write(dst, out, SR44)
     if template:
         import voice_qc
-        y24 = voice_qc.load(dst)
-        print(f"[E] 修复后 jitter {voice_qc.jitter(y24):.2f}%(线≥{j_t * 0.7:.2f})"
-              f" HF {voice_qc.hf_ratio(y24):.4f}(线≥{h_t * 0.8:.4f})")
+        print(f"[E] 修复后 jitter {voice_qc.jitter(voice_qc.load(dst)):.2f}%(线≥{j_t * 0.7:.2f})")
     print(f"[E] 发飘修复 → {dst}")
     return dst
 
