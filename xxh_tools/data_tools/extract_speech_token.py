@@ -50,13 +50,16 @@ if __name__ == "__main__":
     option = onnxruntime.SessionOptions()
     option.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
     option.intra_op_num_threads = 1
-    # providers = ["CUDAExecutionProvider"]
-    providers = [
-        (
-            "CUDAExecutionProvider",
-            {"cudnn_conv_algo_search": "HEURISTIC"},
-        )
-    ]
+    # GPU 机器走 CUDA,无 CUDA 的机器(如 Mac,数据冒烟)自动落 CPU
+    if "CUDAExecutionProvider" in onnxruntime.get_available_providers():
+        providers = [
+            (
+                "CUDAExecutionProvider",
+                {"cudnn_conv_algo_search": "HEURISTIC"},
+            )
+        ]
+    else:
+        providers = ["CPUExecutionProvider"]
     ort_session = onnxruntime.InferenceSession(args.onnx_path, sess_options=option, providers=providers)
     executor = ThreadPoolExecutor(max_workers=args.num_thread)
 
