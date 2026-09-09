@@ -60,8 +60,12 @@ RULES = {
     'cer_total': 0.05,      # 面板:CER gen→final 总增量 ≤5pp(错源事故 6.2pp)
     'utmos_step': 0.5,      # 面板:UTMOS 每步跌幅 ≤0.5(错源事故 E 步 -1.0;F 步注入
                             # jitter 设计内跌~0.35,jitter 与音质指标物理反相关)
-    'timbre_floor': 0.5,    # 面板:换色后音色相似 ≥0.5(未换色~0.14;模板自比 0.92 天花板)
-    'timbre_drop': 0.15,    # 面板:final vs sprime 音色跌幅 ≤0.15(板眼/微移不得丢音色)
+    'timbre_drop': 0.15,    # 面板:final vs gen 音色跌幅 ≤0.15(板眼/微移不得丢音色;
+                            # 无换色链基准=gen,vs ref.wav 的绝对值由 A 步选声决定不再把关)
+    # 2026-09-09 无换色管线(板眼=产品灵魂):D 步限幅后字级贴合控制误差口径,
+    # beat_dev.json 落盘,本表线为初值——星爷用例跑完后按实测分布标定
+    'beat_med_ms': 80,      # 板眼:字终点贴合中位偏差 ≤80ms
+    'beat_over': 0.10,      # 板眼:字终点偏差>150ms 占比 ≤10%
 }
 
 
@@ -172,9 +176,9 @@ def seg_level_jumps(y: np.ndarray, ps: list, thresh_db: float = 3.0) -> int:
 
 
 def warp_violence(gen_words_json: str, tpl_words_json: str) -> float | None:
-    """E 步字级时长因子出界占比(<0.67 或 >1.5):不清晰/卡顿的直接载体。
-    口径与 voice_clone._word_warp 一致(C 步自愈与 G 步闸门同尺;裁边后
-    gen 轴→S' 轴的全局 scale≈1,直接字时长比)。"""
+    """D 步字级时长因子出界占比(<0.67 或 >1.5):不清晰/卡顿的直接载体。
+    口径与 voice_clone._word_warp 一致(C 步自愈与 F 步闸门同尺;裁边后
+    gen 轴直接字时长比,重采样保时长 scale≈1)。"""
     try:
         gw, tw = json.load(open(gen_words_json)), json.load(open(tpl_words_json))
     except (OSError, json.JSONDecodeError):
@@ -264,7 +268,7 @@ _spk, _spk_ref = None, None  # wespeaker 模型, (ref_path, ref_embedding)
 
 
 def timbre_cos(path: str, ref_path: str) -> float:
-    """WeSpeaker CAM+(20 万小时中文)音色余弦相似 vs 换色目标参考音。"""
+    """WeSpeaker CAM+(20 万小时中文)音色余弦相似 vs 参考音(A 步选声/面板基准共用)。"""
     global _spk, _spk_ref
     if _spk is None:
         import wespeaker
@@ -275,13 +279,14 @@ def timbre_cos(path: str, ref_path: str) -> float:
     return float(np.dot(e, r) / (np.linalg.norm(e) * np.linalg.norm(r) + 1e-9))
 
 
-PANEL_STEPS = {'gen.wav': 'C生成', 'sprime.wav': 'D换色', 'aligned.wav': 'E板眼', 'final.wav': 'F成品'}
+PANEL_STEPS = {'gen.wav': 'C生成', 'aligned.wav': 'D板眼', 'final.wav': 'E成品'}
 
 
 def panel(cache: str, text_file: str) -> dict:
-    """机判面板:四产物 × 三指标(CER/UTMOS/音色)+ 每步增量 → 劣化层定位。
-    定位即闭环重跑起点(bad_step X → `--from X --to G` 定向重跑,免全链)。
-    ref.wav=音色基准(A 步选窗=换色目标);缺产物测到哪算哪(--to E 时无 final)。"""
+    """机判面板:三产物 × 三指标(CER/UTMOS/音色)+ 每步增量 → 劣化层定位。
+    定位即闭环重跑起点(bad_step X → `--from X --to F` 定向重跑,免全链)。
+    ref.wav=音色基准(A 步选中的近似声种子,2026-09-09 无换色链);
+    缺产物测到哪算哪(--to D 时无 final)。"""
     with open(text_file) as f:
         ref_text = f.read()
     ref_wav = os.path.join(cache, 'ref.wav')
@@ -320,13 +325,10 @@ def panel(cache: str, text_file: str) -> dict:
          all(-d[1] <= RULES['utmos_step'] for d in deltas.values()) if deltas else True,
          f"每步跌≤{RULES['utmos_step']}"),
     ]
-    tc_after = [tc_v[n] for n in names if n != 'gen.wav']
-    checks.append(('面板 换色音色', f"min {min(tc_after):.3f}(gen 未换色 {tc_v[names[0]]:.3f} 供参照)",
-                   min(tc_after) >= RULES['timbre_floor'], f"≥{RULES['timbre_floor']}"))
-    if 'sprime.wav' in tc_v and 'final.wav' in tc_v:
-        checks.append(('面板 音色保持', f"final {tc_v['final.wav']:.3f} vs sprime {tc_v['sprime.wav']:.3f}"
-                       f"({tc_v['final.wav'] - tc_v['sprime.wav']:+.3f})",
-                       tc_v['final.wav'] - tc_v['sprime.wav'] >= -RULES['timbre_drop'],
+    if 'gen.wav' in tc_v and 'final.wav' in tc_v:
+        checks.append(('面板 音色保持', f"final {tc_v['final.wav']:.3f} vs gen {tc_v['gen.wav']:.3f}"
+                       f"({tc_v['final.wav'] - tc_v['gen.wav']:+.3f})",
+                       tc_v['final.wav'] - tc_v['gen.wav'] >= -RULES['timbre_drop'],
                        f"跌幅≤{RULES['timbre_drop']}"))
     for name, val, ok, rule in checks:
         print(f"{'✅' if ok else '❌'} {name:<13} {val:<38} 规则:{rule}")
@@ -334,7 +336,7 @@ def panel(cache: str, text_file: str) -> dict:
            if d[0] > RULES['cer_step'] or -d[1] > RULES['utmos_step']]
     ok = all(c[2] for c in checks)
     if not ok and bad:
-        print(f"定位:劣化层 {'/'.join(sorted(set(bad)))} → 建议 --from {'/'.join(sorted(set(bad)))} --to G 定向重跑")
+        print(f"定位:劣化层 {'/'.join(sorted(set(bad)))} → 建议 --from {'/'.join(sorted(set(bad)))} --to F 定向重跑")
     print(f"面板结论:{'PASS' if ok else 'FAIL'}")
     return {'ok': ok, 'bad_steps': sorted(set(bad)), 'cer': cer_v, 'utmos': um_v, 'timbre': tc_v,
             'checks': checks}
@@ -445,7 +447,7 @@ def main():
     ap.add_argument('--gen-words', dest='gen_words',
                     help='生成轴字时间戳 json(字级扭曲暴力度指标;可选)')
     ap.add_argument('--panel', dest='panel_dir',
-                    help='机判面板模式:管线 cache 目录(四产物×三指标+劣化层定位)')
+                    help='机判面板模式:管线 cache 目录(三产物×三指标+劣化层定位)')
     ap.add_argument('--ref-text', dest='ref_text', help='CER 参考文本 txt(面板模式必填)')
     ap.add_argument('--json', dest='json_out', help='机判结果另存 json(SaaS 接口)')
     args = ap.parse_args()
