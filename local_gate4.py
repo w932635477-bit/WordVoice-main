@@ -52,13 +52,15 @@ def gen(bb_id, word_marks, dur_global, model):
 
 if __name__ == '__main__':
     ckpt = sys.argv[1] if len(sys.argv) > 1 else 'checkpoints/WordVoice-base-0.5B/wordvoice_llm_zh.pt'
+    ck = ckpt.split('/')[-1].replace('_whole.pt', '')  # step2 多 ckpt 并跑时防同名覆盖(gate3 同款);
+    # 注意不能用 tag 命名——CASES 循环变量 tag 会遮蔽它(out 行取到的是 case 标签)
     G.ALIGNER = MMSFA_Aligner(model_path='checkpoints/mms_fa')
     model = WordVoice(model_dir=G.MODEL_DIR, llm_path=ckpt,
                       flow_path=G.FM_PATH, hyper_yaml_path=G.YAML_PATH)
 
     for bb_id, tag, marks, dur_g in CASES:
         speech, tgt = gen(bb_id, marks, dur_g, model)
-        out = f'probe_out/gate4_bb{bb_id:02d}_{tag}.wav'
+        out = f'probe_out/gate4_{ck}_bb{bb_id:02d}_{tag}.wav'
         torchaudio.save(out, speech, model.sample_rate)
         ok, dur_s, rms, peak = G.alive_check(speech, model.sample_rate)
         line = f'[{tag}] bb_{bb_id:02d} dur={dur_s:.1f}s rms={rms:.4f} peak={peak:.3f} -> {out}'

@@ -22,7 +22,8 @@ from get_timestamp_mmsfa import MMSFA_Aligner  # noqa: E402
 from cosyvoice.cli.cosyvoice import WordVoice  # noqa: E402
 
 OFFICIAL = 'checkpoints/WordVoice-base-0.5B/wordvoice_llm_zh.pt'
-CKPT = 'checkpoints/WordVoice-base-0.5B/wordvoice_llm_zh.pt'
+CKPT = sys.argv[1] if len(sys.argv) > 1 else OFFICIAL
+TAG = CKPT.split('/')[-1].replace('_whole.pt', '')  # step2 多 ckpt 并跑时防同名覆盖
 TEXTS = [  # 数字用阿拉伯形式=whisper 转写口径(TTS 前端会正常读「8点」),避免字数假错
     '今天天气不错,我们去公园散步吧。',
     '明天早上8点,我们在地铁站集合。',
@@ -69,7 +70,7 @@ if __name__ == '__main__':
     asr = whisper.load_model('small')  # funasr 1.4.15 本 venv 残缺,换 whisper(缓存齐,A/B 同口径)
 
     summary = {}
-    for tag, llm in [('official', OFFICIAL), ('ep12', CKPT)]:
+    for tag, llm in [('official', OFFICIAL), (TAG, CKPT)]:
         model = WordVoice(model_dir=G.MODEL_DIR, llm_path=llm,
                           flow_path=G.FM_PATH, hyper_yaml_path=G.YAML_PATH)
         wers, rows = [], []
@@ -90,6 +91,6 @@ if __name__ == '__main__':
         print(f'== {tag} 均WER {mean:.1f}% ==', flush=True)
         del model
 
-    diff = summary['ep12'][0] - summary['official'][0]
-    print(f'\n门③: official {summary["official"][0]:.1f}% vs ep12 {summary["ep12"][0]:.1f}% '
+    diff = summary[TAG][0] - summary['official'][0]
+    print(f'\n门③: official {summary["official"][0]:.1f}% vs {TAG} {summary[TAG][0]:.1f}% '
           f'(差 {diff:+.1f}pp)——{"PASS 零伤" if diff < 5 else "FAIL 退化"}')
