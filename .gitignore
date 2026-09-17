@@ -9,3 +9,19 @@ checkpoints/
 .env
 .DS_Store
 .infigraph/
+
+# 2026-09-17 工作树清理:模型/数据/产物目录不入库
+step2_ckpts/
+step2_pilot/
+datasets/
+datasets_processed/
+outputs/
+probe_out/
+probe_out_firsttrain/
+stage3_out/
+bringhome/
+cloud_pack/
+ss_stretch/
+test_template/
+bringhome_step2pilot.tar.gz
+dialect_ref/*.aiff

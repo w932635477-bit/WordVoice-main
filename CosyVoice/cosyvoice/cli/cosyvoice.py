@@ -16,7 +16,12 @@ import time
 from typing import Generator
 from tqdm import tqdm
 from hyperpyyaml import load_hyperpyyaml
-from modelscope import snapshot_download
+try:
+    from modelscope import snapshot_download
+except ImportError:
+    # 云机缝合环境 cryptography ABI 炸导致 modelscope 链断(9-11);
+    # 模型全走本地路径,探针/推理不需要 modelscope 下载功能
+    snapshot_download = None
 import torch
 from cosyvoice.cli.frontend import CosyVoiceFrontEnd
 from cosyvoice.cli.model import CosyVoiceModel, CosyVoice2Model, CosyVoice3Model

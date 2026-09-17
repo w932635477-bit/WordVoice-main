@@ -1,5 +1,5 @@
 {
-  "_doc": "方言种子注册表:项目方言选择器的数据源。新增一种方言=放一段约10s真人录音(24k mono wav)+填一条记录。transcript 必须与录音逐字对应(zero-shot 的 prompt_text)。",
+  "_doc": "方言种子注册表:项目方言选择器的数据源。新增一种方言=放一段约10s真人录音(24k mono wav)+填一条记录,入册前先过 ref_healthgate.py(锚=d_shandong_m)。transcript 必须与录音逐字对应(zero-shot 的 prompt_text)。女声臂禁用 longanhuan_v3 系直接合成(token 对 5A 真人训练分布 OOD,9-12 E7/E8 定案);替代路=复刻音色重新生成 token(P2 三候选全过健康门,9-12)。官方论文(§2.1 训练/§4.1 评测)与 demo 参考全为真人,合成参考属官方未测路径,入册前必须过 ref_healthgate.py。",
   "zh_cn": {
     "label": "普通话",
     "wav": "dialect_ref/zh_cn.wav",
@@ -115,10 +115,11 @@
     "label": "山东话(女声)",
     "wav": "dialect_ref/d_shandong_f.wav",
     "transcript": "今儿个天气真好，咱去菜市场，买苹果跟梨，再顺便逛逛书店。",
-    "note": "API 生成(2026-09-07,cosyvoice-v3-flash):longanhuan_v3 + 指令「请用山东话表达。」;用户判听=正宗,通过",
+    "note": "API 复刻生成(2026-09-12,P2 闭环):longwan_v3 复刻音色 dvxfem + 增强山东指令;ref_healthgate 健康门 0.9× + 用户人耳(9-12)双过。旧 longanhuan_v3 直合成版=token OOD 毒源已弃(E7/E8,9-12),详见 docs/research/2026-09-12-CV3参数体系与WordVoice能力边界调研.md",
     "api": {
-      "voice": "longanhuan_v3",
-      "instruction": "请用山东话表达。"
+      "voice": "cosyvoice-v3-flash-dvxfem-76c2777b383e44f88edbf1fc6b4588e5",
+      "instruction": "请用地道的山东话表达，口音要浓。",
+      "source_voice": "longwan_v3"
     }
   },
   "d_shandong_m": {

@@ -10,7 +10,7 @@
 import math
 
 TOKEN_MS = 40          # 1 token = 40ms(25 token/s)
-MAX_DUR_MS = 1000      # 生成器硬顶(引擎 clamp 上限1400,1200已探针崩溃)
+MAX_DUR_MS = 1000      # 生成器硬顶(引擎 clamp 上限1360=34档,1200已探针崩溃)
 
 BANSHI = {
     'liushui': {       # 流水板/快板:有板无眼,每字一拍

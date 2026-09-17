@@ -86,10 +86,14 @@ def get_acoustic_boundaries(words, utt_duration):
     """
     计算当前字与下一个字之间的时间间隔，返回 b0~b3 边界标签列表。
     规则：保留两位小数后计算差值
+
+    ⚠️ 纯几何口径(不看音频),历史版本。间隙处是拖腔(持续发声)还是真静音,
+    该函数无从得知——拖腔会被错标成 b1-b4。新语料请用 get_drag_aware_boundaries。
+    (2026-09-14 训练标注链审计定案,报告 §10/§11)
     """
     boundaries = []
     num_words = len(words)
-    
+
     for i, w in enumerate(words):
         end = w['end']
         if i < num_words - 1:
@@ -108,10 +112,93 @@ def get_acoustic_boundaries(words, utt_duration):
             label = "b3"
         else:
             label = "b4"
-        
+
         boundaries.append(label)
-        
+
     return boundaries
+
+
+# --- E4 声学口径(2026-09-14 训练标注链审计工程化,报告 §10/§11 + 独立复核)---
+# 判定与 audit_drag_corpus.py / /tmp/follow3.py 同口径,训练与推理两侧统一:
+# 拖腔 = 字间 gap >= 40ms 且 相对有声参照(p70)能量落差 < 10dB 且 谐波双证。
+# 谐波双证来自独立复核教训:纯能量尺在低电平残留(合成底噪/气声)上会误判,
+# 必须「相对落差 + periodicity」双证。
+DRAG_DROP_DB = 10.0      # 与有声参照的落差阈值(dB),小于此 = 声音仍在延续
+DRAG_MIN_GAP = 0.04      # 间隙 >= 40ms 才做拖腔判定,更短的无差别
+DRAG_PERIOD_THR = 0.3    # torchcrepe periodicity 单帧阈值
+DRAG_VOICED_RATIO = 0.5  # 间隙内 periodicity 超阈帧占比 >= 此值 = 有谐波
+MAX_WORD_DUR_S = 1.36    # 34 token 帧 / 25Hz,防 dur 标签超 max_duration=35
+LN10_TO_DB = 20.0 / np.log(10.0)  # log 域差 -> dB
+
+
+def _frames_in(t0, t1, frame_times):
+    idx = np.where((frame_times >= t0) & (frame_times < t1))[0]
+    return idx
+
+
+def get_drag_aware_boundaries(words, utt_duration, log_rms, periodicity, hop_s):
+    """E4 声学口径的 bnd + 拖腔折算。
+
+    间隙判定:落差 < DRAG_DROP_DB 且间隙内谐波帧占比 >= DRAG_VOICED_RATIO
+    => 拖腔:折进前字 dur(end 延长到 next_start,clamp MAX_WORD_DUR_S),bnd 给 b0;
+    否则真静音 => 按官方几何阈值分档 b1-b4(与 get_acoustic_boundaries 同表)。
+
+    log_rms: log 域 RMS 帧(未归一化);periodicity: torchcrepe 周期性帧;
+    hop_s: 帧移(秒)。返回 (boundaries, folded_words, drag_folds),
+    folded_words 为折算后的字 span 深拷贝(原 words 不动),drag_folds 记录
+    (字序号, 折入秒数) 供审计。
+    """
+    n = min(len(log_rms), len(periodicity))
+    frame_times = np.arange(n) * hop_s
+    log_rms, periodicity = log_rms[:n], periodicity[:n]
+
+    # 有声参照:本条所有字 span 内帧 log-rms 的 p70(与 audit 同式)
+    ref_idx = np.concatenate([_frames_in(w['start'], w['end'], frame_times)
+                              for w in words]) if words else np.array([])
+    ref_db = float(np.percentile(log_rms[ref_idx], 70)) if len(ref_idx) else 0.0
+
+    boundaries, drag_folds = [], []
+    folded = [dict(w) for w in words]
+    num_words = len(words)
+
+    for i, w in enumerate(words):
+        end = w['end']
+        next_start = words[i + 1]['start'] if i < num_words - 1 else utt_duration
+        gap = next_start - end
+
+        if gap >= DRAG_MIN_GAP:
+            # 截尾 20-80% 间隙中段(与 audit seg_db 同式),防边界帧污染
+            g_idx = _frames_in(end, next_start, frame_times)
+            m = len(g_idx)
+            core = g_idx[int(m * 0.2): max(int(m * 0.2) + 1, m - int(m * 0.2))]
+            if len(core) == 0:
+                core = g_idx
+            drop_db = (ref_db - float(log_rms[core].mean())) * LN10_TO_DB if len(core) else None
+            voiced_ratio = float((periodicity[core] > DRAG_PERIOD_THR).mean()) if len(core) else 0.0
+
+            if drop_db is not None and drop_db < DRAG_DROP_DB and voiced_ratio >= DRAG_VOICED_RATIO:
+                # 拖腔:折进前字 dur,bnd 归 0(与推理侧 follow3 折算同义,秒域相加)
+                fold = min(gap, MAX_WORD_DUR_S - (end - w['start']))
+                if fold > 0:
+                    folded[i]['end'] = end + fold
+                    drag_folds.append((i, round(fold, 3)))
+                boundaries.append("b0")
+                continue
+
+        # 真静音/无缝:官方几何分档
+        if gap <= 0.00:
+            label = "b0"
+        elif gap <= 0.05:
+            label = "b1"
+        elif gap <= 0.18:
+            label = "b2"
+        elif gap <= 0.40:
+            label = "b3"
+        else:
+            label = "b4"
+        boundaries.append(label)
+
+    return boundaries, folded, drag_folds
 
 
 def extract_f0_energy_crepe_words(
@@ -171,6 +258,7 @@ def extract_f0_energy_crepe_words(
     # 4. log 变换
     if log_f0: f0 = np.log(f0 + 1e-8)
     if log_energy: energy_rms = np.log(energy_rms + 1e-8)
+    raw_log_rms = energy_rms.copy()  # log 域 RMS 原始副本,供 E4 声学口径边界判定(勿归一化)
 
     # 保留一份原始 f0
     raw_f0_norm = normalize_minmax(f0.copy(), FIXED_F0_MIN, FIXED_F0_MAX, target_range=(-1, 1))
@@ -207,7 +295,9 @@ def extract_f0_energy_crepe_words(
     f0, energy_rms, periodicity = f0[:n_frames], energy_rms[:n_frames], periodicity[:n_frames]
     energy_rms = np.where(energy_rms < low_thr, low_thr, energy_rms) # 能量下限裁剪，防止过多静音区导致的极端值
 
-    word_boundaries = get_acoustic_boundaries(words, utt_duration)
+    # E4 声学口径:拖腔折进前字 dur + bnd(几何版 get_acoustic_boundaries 仅存档,勿再用于训练数据)
+    word_boundaries, mfa_words_folded, drag_folds = get_drag_aware_boundaries(
+        words, utt_duration, raw_log_rms, periodicity, hop_length / sr)
 
     word_f0s = [] # a: F0均值
     word_f0_slopes = [] # b: F0斜率（线性回归斜率）
@@ -215,7 +305,9 @@ def extract_f0_energy_crepe_words(
     word_tones = [] # 语调类别（峰/谷/升/降/平）
     word_energys = [] # energy均值
     
-    for j, w in enumerate(words):
+    # 字级池化用 E4 折算后 span:拖腔段(韵母延续)的 f0/eng/tone 归前字,
+    # 与 dur 标签及推理侧条件器同口径(折算 span 提五维)
+    for j, w in enumerate(mfa_words_folded):
         start, end = w['start'], w['end']
         duration = end - start
         core_start = start + duration * 0.10
@@ -288,6 +380,8 @@ def extract_f0_energy_crepe_words(
         'tone_words': np.array(word_tones), # int
         'energy_words': word_energys_np, # eng
         'boundary_words': np.array(word_boundaries), # bnd
+        'mfa_words_drag_folded': mfa_words_folded,   # E4 折算后字 span(原 mfa_words 不动)
+        'drag_folds': drag_folds,                    # [(字序号, 折入秒数)] 审计记录
         'n_frames': n_frames
     }
 

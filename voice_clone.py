@@ -16,10 +16,14 @@
   B 字级标注:MMSFA 对齐模板 → tpl_words.json(板眼轴;文本须与音频严格配套)
   C 方言生成+自愈:CV3 选中声音分句→裁边+响度归一+可控段间静音拼接;句级
     speech_rate 校正闭环(节奏控制前移生成端,CV3 同参数确定性输出,rate 是
-    唯一节奏杠杆,重掷=换 rate,保留=省 API)
-  D 板眼移植(核心工序):PSOLA@44.1k 字级 DurationTier 锁模板(因子=暴力界
-    0.67~1.5,板眼贴合优先)+ 气口移植(非真气口间隙音频域删样本;真气口保模板
-    间隙)+ 能量包络移植。字级板眼贴合度落盘 beat_dev.json(相邻字终点间隔与模板
+    唯一节奏杠杆,重掷=换 rate,保留=省 API);停顿结构注入(2026-09-10):
+    句界拼接静音逐处=模板间隙,句内模板真气口处注 <break>(SSML 与 speech_rate
+    参数并存,冒烟实测;过冲不标定,D 步间隙因子精修)
+  D 板眼移植(核心工序):Signalsmith 流式时变拉伸@44.1k 字级锁模板(自写薄绑定
+    ss_stretch,2026-09-10 替换 PSOLA——分段常数因子相邻比>1.5× 共 52 处=顿感、
+    高倍拉伸颗粒感=沙沙;段表驱动逐段 process 段间状态连续,台阶变斜坡;字段因子
+    =暴力界 0.67~2.5,板眼贴合优先)+ 气口移植(非真气口间隙音频域删样本;真气口
+    保模板间隙)+ 能量包络移植。字级板眼贴合度落盘 beat_dev.json(相邻字终点间隔与模板
     同间隔的偏差,差分口径,F 闸门消费)——执行位置在源轴上精确可算(控制误差,
     无测量噪声;绝对位置口径会把赤字分摊的设计停顿记成累计假偏差,已废弃)。
   E 发飘修复:门控 OU 微移,闭环校准 σ 至模板 jitter 75%。包络跟随激励器已删
@@ -53,6 +57,8 @@ SR44 = 44100          # 板眼/修复链(PSOLA 工作率)
 SR24 = 24000          # CV3 API / MMSFA / F0 测量
 BASE = os.path.dirname(os.path.abspath(__file__))
 XXH = os.path.join(BASE, 'xxh_tools')
+sys.path.insert(0, os.path.join(BASE, 'ss_stretch'))
+import ss_stretch  # Signalsmith 流式时变拉伸薄绑定(D 步执行层,ss_stretch/build.sh 重建)
 F0_SEX_ST = 6.0       # A 步性别护栏:选中声音与模板 F0 差>6st 报警(选错声=bug)
 SIGMA_D, TAU = 92e-6, 5e-3  # E 步微移(星爷用例标定;激励器已删 2026-09-09)
 SEG_GAP = 0.12         # C 步拼接段间静音(可控,替代 CV3 随机首尾静音)
@@ -64,9 +70,16 @@ WARP_GATE = 0.32       # 暴力段占比闸门(已批27.3%/崩坏37.7%)
 # 46% 字被钳、连唱长句(290字仅11真气口)逐字累积,板眼贴合中位 787ms 爆表——用户
 # 裁决板眼=产品灵魂,音质换板眼;回旧链暴力界,音质由 E 步修复+F 闸门把关)
 E_FACTOR_LO, E_FACTOR_HI = WARP_LO, WARP_HI
+# 拉方向单侧放宽 2.5(2026-09-10 0910f 诊断定案):拖腔处字间点只留 FLOW_SEAM,
+# 模板拖腔时值整段压给下一字去「唱」(71/291 段 raw>1.5,其中 2.0~2.5 共 20 段),
+# 1.5 上界把字掐在半途=落拍早、板眼漂移;唱腔里拉长=拖腔听感方向本就对,
+# PSOLA 拉向质量远好于压向(压碎才是 CER 崩点)。压向 0.67 不动。执行界与
+# F 闸门暴力界(标注域)解耦:F 量生成端字长分布,此处是执行端真实因子
+E_FACTOR_HI = 2.5
 BEAT_OVER_MS = 150     # D 步板眼贴合:字终点偏差超标线(F 闸门同尺)
 GAP_SPREAD_CAP = 0.15  # D 步赤字分摊单处上限:集中拉长听感突兀,溢出顺延后续气口
 GAP_KEEP = 0.3         # D 步真气口判定容差(距模板真气口中心)
+FLOW_SEAM = 0.05       # 非人声停顿处(拖腔/贴字)目标间隙:流过不留气口(2026-09-10)
 GAP_SEARCH = 0.040     # D 步删气口切口精修:能量最小值搜索半径(mer.vin 三步法)
 GAP_XFADE = 0.005      # D 步删气口拼接 crossfade 时长(接缝软过渡消新 click)
 STEPS = 'ABCDEF'
@@ -161,11 +174,15 @@ def _word_warp(gen_words: list, tpl_words: list) -> float:
     return float(((facs < WARP_LO) | (facs > WARP_HI)).mean())
 
 
-def _breath_centers(tpl_y: np.ndarray) -> list:
-    """模板真气口中心(-42dB RMS ≥80ms)。标注间隙≠听感间隙:字间拖腔/伴奏让标注
-    间隙里有声(人耳听连贯),成品只能以真静音处为气口锚点(2026-09-08 架构修复)。"""
+def _voice_pause_centers(tpl_y: np.ndarray) -> list:
+    """模板人声真停顿中心(HPSS 谐波轨 -42dB ≥80ms)。竹板伴奏模板里人声停顿常被
+    竹板填充,原始轨静音检测(_breath_centers)看不见;谐波轨滤掉打击瞬态后同尺
+    检测=人声停顿全集(真静音+竹板填充)。星爷实测 34 段,覆盖 29 处标注间隙/8.0s,
+    大间隙全部命中(标注间隙≠人声停顿:拖腔/贴字处 190 处/20.3s 里有声,全留静音
+    =把假气口从 42 处换成 36 处)。C 步停顿注入/D 步空当锁模板共用此口径。"""
+    h, _ = librosa.effects.hpss(tpl_y.astype(np.float32), margin=2.0)
     hop = int(0.025 * SR44)
-    rms = librosa.feature.rms(y=tpl_y, frame_length=int(0.05 * SR44), hop_length=hop)[0]
+    rms = librosa.feature.rms(y=h, frame_length=int(0.05 * SR44), hop_length=hop)[0]
     silent = 20 * np.log10(rms + 1e-9) < -42.0
     centers, i = [], 0
     while i < len(silent):
@@ -181,7 +198,7 @@ def _breath_centers(tpl_y: np.ndarray) -> list:
     return centers
 
 
-def step_c(text: str, api: dict, cache: str, tpl_words: list) -> list:
+def step_c(text: str, api: dict, cache: str, tpl_words: list, tpl_y: np.ndarray) -> list:
     """CV3 分句生成→裁边+响度归一+可控段间静音拼接→MMSFA 标注→节奏自愈重掷。
     切分优先级:文本行(数来宝行=自然句界)> 标点 > 100字块兜底。
     实测(2026-09-08):DashScope >150 字整篇调用不可靠,单句 ≤100 字稳定。
@@ -200,17 +217,104 @@ def step_c(text: str, api: dict, cache: str, tpl_words: list) -> list:
                                          [s[i:i + 100] for i in range(0, len(s), 100)])]
     d_tpl = tpl_words[-1]['end']
     path = os.path.join(cache, 'gen.wav')
-    rates = [1.0] * len(chunks)  # 句级 rate 向量(synth_api 逐 chunk 独立传)
     # chunk→字序映射(字数对齐 MMSFA 整篇标注;失配退化全局)
     chars = [len(re.sub(r'\s', '', c)) for c in chunks]
     bounds = ([0] + list(np.cumsum(chars[:-1]))) if chunks and sum(chars) == len(tpl_words) else None
+    # 停顿结构注入(2026-09-10 两刀之二;根因=生成端从未收到模板停顿:42 假气口
+    # 11.05s vs 模板人声真停 29 处/8.0s):句界人声停→拼接静音逐处=模板该处间隙
+    # (样本级精准零过冲);句内人声停→<break time="Xms"/> 注入 chunk 文本;拖腔/
+    # 贴字处→小缝流过(标注间隙≠人声停顿,全留静音=造新假气口)。SSML 与 SDK
+    # speech_rate 构造参数并存已冒烟实测(2026-09-10);+20% 过冲不标定——D 步
+    # 间隙因子把生成静音精修到模板时长,拉压静音无音质损失。人声停口径=HPSS
+    # 谐波轨(_voice_pause_centers,竹板填充的停顿也可见),与 D 步锁模板同源。
+    vpause = _voice_pause_centers(tpl_y)
+    n_split = 0
+    if bounds is not None:
+        # 引擎 413 边界(2026-09-10 探针实测):<speak> 首字后紧跟 <break> 触发
+        # cosyvoice 引擎 413(句0「哼|还」440ms/句23「把|我」/句32「发|誓」三处
+        # 复现,同句 break 挪后即恢复,前插标点也救不了)。首字后人声停改拆句:
+        # 该字后一分为二(循环至不动点,防「哼|哼|还」连续首停),停顿落到句界
+        # 由拼接静音逐处锁模板间隙(seg_gap 人声停分支)——样本级零过冲,比
+        # break 还干净。
+        split_at = []
+        while True:
+            hit = None
+            for i, c in enumerate(chunks):
+                pos = next((k for k, ch in enumerate(c) if not ch.isspace()), None)
+                if pos is None or pos + 1 >= len(c):
+                    continue
+                j = bounds[i] + sum(1 for ch in c[:pos] if not ch.isspace())
+                if j + 1 >= bounds[i] + chars[i]:
+                    continue
+                gap = tpl_words[j + 1]['start'] - tpl_words[j]['end']
+                if gap >= 0.1 and any(abs(tpl_words[j]['end'] + gap / 2 - b)
+                                      < GAP_KEEP for b in vpause):
+                    hit = (i, pos)
+                    break
+            if hit is None:
+                break
+            i, pos = hit
+            chunks[i:i + 1] = [chunks[i][:pos + 1], chunks[i][pos + 1:]]
+            split_at.append(i)
+            n_split += 1
+            chars = [len(re.sub(r'\s', '', c)) for c in chunks]
+            bounds = [0] + list(np.cumsum(chars[:-1]))
+        # 拆出前缀预检:单字语气词(哼)被 SSR 稳定拒(标点救不了,2026-09-10
+        # 实测),撤销该拆分防整链崩——停顿降级 D 步间隙因子近似;残余首字后
+        # 停顿注入循环也不再注 break(硬注=413)
+        for i in sorted(split_at, reverse=True):
+            try:
+                synth_api(chunks[i], api)
+            except Exception:
+                pre = chunks[i]
+                chunks[i:i + 2] = [pre + chunks[i + 1]]
+                n_split -= 1
+                print(f"[C] ⚠️ 前缀「{pre}」被 SSR 拒,拆分撤销(停顿降级 D 步近似)", flush=True)
+        if split_at:
+            chars = [len(re.sub(r'\s', '', c)) for c in chunks]
+            bounds = [0] + list(np.cumsum(chars[:-1]))
+    texts, injs, n_brk = list(chunks), [0.0] * len(chunks), 0
+    rates = [1.0] * len(chunks)  # 句级 rate 向量(拆句后长度;synth_api 逐 chunk 独立传)
+    if bounds is not None:
+        for i, c in enumerate(chunks):
+            lo, hi, out, seen, secs = bounds[i], bounds[i] + chars[i], [], 0, 0.0
+            for ch in c:
+                out.append(ch)
+                if not ch.isspace():
+                    j = lo + seen
+                    seen += 1
+                    if j + 1 < hi and seen >= 2:  # 首字后不注(拆句/撤销已分流,硬注=413)
+                        gap = tpl_words[j + 1]['start'] - tpl_words[j]['end']
+                        if gap >= 0.1 and any(abs(tpl_words[j]['end'] + gap / 2 - b)
+                                              < GAP_KEEP for b in vpause):
+                            out.append(f'<break time="{int(round(gap * 1000))}ms"/>')
+                            secs += gap
+            if secs > 0:
+                texts[i] = f'<speak>{"".join(out)}</speak>'
+                injs[i] = secs
+                n_brk += 1
+
+    def seg_gap(i: int) -> float:
+        """句 i/i+1 拼接静音:人声停→模板该处字间隙;拖腔/贴字→小缝(失配退化 SEG_GAP)。"""
+        if bounds is None:
+            return SEG_GAP
+        j = bounds[i] + chars[i] - 1
+        if j + 1 >= len(tpl_words):
+            return SEG_GAP
+        gap = tpl_words[j + 1]['start'] - tpl_words[j]['end']
+        mid = tpl_words[j]['end'] + gap / 2
+        vp = any(abs(mid - b) < GAP_KEEP for b in vpause)
+        return float(np.clip(gap, 0.02, 2.0)) if vp else min(gap, SEG_GAP)
+
+    print(f"[C] 停顿注入:句界间隙逐处锁模板,首字停顿拆句 {n_split} 处,"
+          f"{n_brk} 句内注 break 共 {sum(injs):.2f}s", flush=True)
     rate, best = None, None  # rate=退化模式全局值;best=(violence, gen, words)
     keep = [None] * len(chunks)  # 已收敛句的归一段(好句骰子不重掷)
     over = set(range(len(chunks)))  # 待重掷句(首轮全量)
     prev = {}  # i -> (本轮生成所用 rate, 本轮实测句级偏差)——在线估计该句响应幂律
     for rnd in range(C_TRIES):
         raw = []
-        for i, (c, r) in enumerate(zip(chunks, rates)):
+        for i, (c, r) in enumerate(zip(texts, rates)):
             if i not in over and keep[i] is not None:
                 raw.append(keep[i])
             else:
@@ -221,8 +325,9 @@ def step_c(text: str, api: dict, cache: str, tpl_words: list) -> list:
         if len(pieces) == 1:
             gen = pieces[0]
         else:
-            sil = np.zeros(int(SEG_GAP * SR24))
-            gen = np.concatenate([x for p in pieces for x in (p, sil)])[:-len(sil)]
+            sils = [np.zeros(int(seg_gap(i) * SR24)) for i in range(len(pieces) - 1)]
+            gen = np.concatenate([x for i, p in enumerate(pieces)
+                                  for x in ((p, sils[i]) if i < len(sils) else (p,))])
         sf.write(path, gen, SR24)
         words = step_b(path, text, cache, 'gen')
         v = _word_warp(words, tpl_words)
@@ -231,14 +336,18 @@ def step_c(text: str, api: dict, cache: str, tpl_words: list) -> list:
         over = set()
         if bounds is not None:
             for i in range(len(chunks)):  # 句级偏差→下轮只重掷超阈句并校正 rate
-                # 双侧纯发声跨度(都不含句间停顿,停顿由 D 步真气口逻辑管):gen=裁边
-                # 段长(拼接位置本循环精确已知,MMSFA 全文件对齐对静音归属不稳定,
-                # 同音频「哼」两次对齐 0.34s/1.22s,词跨度口径抖动 ±0.6s);tpl=首词
-                # 起点→末词终点(含句后气口会把 gen 逼去用语音填模板停顿,句3 实差
-                # -1.5% 被记 -18.8% 卡 rate 地板的实测踩坑)
-                g_dur = len(pieces[i]) / SR24
-                e_idx = min(bounds[i] + chars[i] - 1, len(tpl_words) - 1)
-                t_dur = tpl_words[e_idx]['end'] - tpl_words[bounds[i]]['start']
+                # 双侧纯字声口径(2026-09-10 二刀重跑两版踩坑定案):段长口径把
+                # CV3 字间自然停顿(实测 16.4s)当语声——总量看着贴上,字声实测
+                # 27.1s vs 模板字段 40s 每字短 32%,D 步拉 1.48× 全卡上界;句跨
+                # 度口径则把模板间隙记进 t 逼 rate 逼慢两走极端。定案:g=句内
+                # MMSFA 字长和(静音归属抖动只影响词跨度 ±0.6s,字长和稳定;
+                # 注入静音天然不在字长内),t=句内模板字段和——字声对字声,
+                # rate 只管字声语速,CV3 自然停顿/模板间隙全归 D 步删气口+锁模板。
+                e_idx = min(bounds[i] + chars[i] - 1, len(tpl_words) - 1, len(words) - 1)
+                g_dur = max(0.1, sum(words[j]['end'] - words[j]['start']
+                                     for j in range(bounds[i], e_idx + 1)))
+                t_dur = max(0.1, sum(tpl_words[j]['end'] - tpl_words[j]['start']
+                                     for j in range(bounds[i], e_idx + 1)))
                 if t_dur > 0.1 and g_dur > 0.1:
                     d_i = g_dur / t_dur
                     if abs(d_i - 1) > 0.06:
@@ -314,7 +423,7 @@ def _refined_gap_cut(y: np.ndarray, wins: list) -> tuple:
         a2 = zc_before(max(lo + 1, c - w // 2), lo)          # 钳位:永不出间隙
         b2 = zc_after(min(hi - 1, c + w - w // 2), hi)
         if b2 <= a2:
-            a2, b2 = a, b  # 间隙过窄精修失效,退回原切口
+            continue  # 钳位内无空间:不删(退回原切口会越钳位削字缘)
         starts.append(pos)
         pieces.append(y[pos:a2])
         pos = b2
@@ -336,15 +445,18 @@ def _refined_gap_cut(y: np.ndarray, wins: list) -> tuple:
 
 
 def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, cache: str) -> str:
-    """层2 PSOLA@44.1k:gen(CV3 方言版,librosa.load 自动重采样 24k→44.1k)字级
-    映射到模板轴(DurationTier 分段线性),根除块式变速的相邻块跳变;能量包络时间
-    等效移植。输出=QC 基件(DNSMOS 在微移前测)。
+    """层2 Signalsmith 流式时变拉伸@44.1k(2026-09-10 替换 PSOLA 重合成:分段常数
+    因子相邻比>1.5× 共 52 处=顿感,高倍拉伸颗粒感=沙沙;薄绑定逐段 process 段间
+    状态连续=台阶变斜坡):gen(CV3 方言版,librosa.load 自动重采样 24k→44.1k)字级
+    映射到模板轴(连续段表+样本精确计数),能量包络时间等效移植。输出=QC 基件
+    (DNSMOS 在微移前测)。
 
     气口移植(2026-09-08 架构修复):标注间隙≠听感间隙——模板字间拖腔/伴奏让
     标注间隙里有声(人耳听连贯),gen 的句读停顿映射进去=同时长真空=一顿一顿。
     修复:非模板真气口位置的静音(音频域检测,-42dB/80ms 与 F 闸门同尺,免疫
-    MMSFA 标注噪声)按预算删样本——预算=gen 总长−模板长,等比例分配到各停顿(长
-    停顿多删):删后 PSOLA 全局因子≈0 只做字级微调。v2 一刀切删 8.5s 教训:须拉
+    MMSFA 标注噪声)逐处配额删样本——配额=模板该处字间隙(2026-09-10 两刀之一:
+    旧全局预算=gen−模板,gen 偏短时恒 0 从未激活,星爷 42 假气口全保留进成品)。
+    v2 一刀切删 8.5s 教训:须拉
     +8.8% 且局部超±15% 限幅,末尾补零死静音+断裂 9→14;逐处「模板间隙配额」也不
     可行(探针实测:字级线性映射把停顿摊进模板字内,38 窗 30 个配额 0,总删量仍
     7.4s)。真气口 ±GAP_KEEP 内保模板间隙。省下的时值让给相邻字。
@@ -356,10 +468,11 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
     y, _ = librosa.load(gen_path, sr=SR44)
     scale = len(y) / SR44 / (gen_words[-1]['end'] + 0.05)  # gen 轴 → 源轴微校正(重采样保时长,≈1)
     d_tpl = len(tpl_y) / SR44
-    breath = _breath_centers(tpl_y)
+    vpause = _voice_pause_centers(tpl_y)
 
-    def is_real_breath(mid: float) -> bool:
-        return any(abs(mid - b) < GAP_KEEP for b in breath)
+    def is_vp(mid: float) -> bool:
+        """模板轴 mid 处是否人声真停顿(HPSS 谐波轨口径,C 步注入同源)。"""
+        return any(abs(mid - b) < GAP_KEEP for b in vpause)
 
     # 非真气口静音删样本:音频域静音检测驱动(2026-09-09 定案,替代 MMSFA 标注
     # 间隙驱动——全文件对齐噪声让真静音被标成语音而漏删,F 实测气口 43 处 vs 模板
@@ -378,7 +491,7 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
     hop_g = int(0.025 * SR44)
     rms_g = librosa.feature.rms(y=y, frame_length=int(0.05 * SR44), hop_length=hop_g)[0]
     sil = 20 * np.log10(rms_g + 1e-9) < -42.0
-    sil_segs = []  # (t0,t1) 非真气口静音段
+    sil_segs = []  # (t0,t1) gen 静音段(≥80ms;人声停/贴字由下方配额分流)
     i = 0
     while i < len(sil):
         if sil[i]:
@@ -386,16 +499,25 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
             while j < len(sil) and sil[j]:
                 j += 1
             t0, t1 = i * 0.025, j * 0.025
-            if (t1 - t0) >= 0.08 and not is_real_breath(tpl_axis((t0 + t1) / 2)):
+            if (t1 - t0) >= 0.08:
                 sil_segs.append((t0, t1))
             i = j
         else:
             i += 1
-    budget = max(0.0, len(y) / SR44 - d_tpl)  # 删量预算=超出模板的量
-    g_tot = sum(t1 - t0 for t0, t1 in sil_segs)
+    # 删气口逐处配额(2026-09-10 两刀之一:空当锁模板·人声口径):人声停处静音
+    # 目标=模板该处字间隙(tpl_axis 定位字对);贴字/拖腔处目标=FLOW_SEAM——生成
+    # 端假气口(星爷实测 42 处/11.05s)收拢,机判气口口径同步变真(F 闸门基准=gen,
+    # C 步注入后 gen 停顿结构已≈模板)。替代旧全局预算(gen−模板,gen 偏短时恒 0
+    # 从未激活)。
+    tstarts = np.array([w['start'] for w in tpl_words])
+    tends = np.array([w['end'] for w in tpl_words])
     wins = []  # (删窗 a,b, 静音钳位 lo,hi)样本坐标
     for t0, t1 in sil_segs:
-        cut = int((t1 - t0) * (budget / g_tot) * SR44) if g_tot > 0 else 0
+        mid_t = tpl_axis((t0 + t1) / 2)
+        j = int(np.searchsorted(tstarts, mid_t))
+        quota = (float(np.clip(tstarts[j] - tends[j - 1], 0.0, 2.0))
+                 if 0 < j < len(tstarts) and is_vp(mid_t) else FLOW_SEAM)
+        cut = int((t1 - t0 - quota) * SR44)
         if cut <= 0:
             continue
         c = int((t0 + t1) / 2 * SR44)
@@ -412,32 +534,46 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
                 s, n = ms, mn
         return (n + i - s) / SR44
 
-    pts = [(0.0, 0.0, False)]  # (源x, 目标v, 真气口标记=此点是间隙段的终点)
+    # 首尾段按间隙语义(gp=True):模板开头过门/结尾静音是伴奏留白,拉压无伤、
+    # 不计暴力统计(0910d 诊断:首段 v 跨=模板过门 440ms/x=gen 开头垫 60ms,当
+    # 字段统计虚增超界)。首尾段非人声停,不进赤字分摊(rb=False)。
+    pts = [(0.0, 0.0, True, False)]  # (源x, 目标v, 间隙段终点, 人声停=赤字分摊对象)
     for i, (g, t) in enumerate(zip(gen_words, tpl_words)):
         if i == 0:
-            pts.append((remap(g['start'] * scale), t['start'], False))
-        pts.append((remap(g['end'] * scale), t['end'], False))
+            # 终点 gp=True:首段(模板过门)按间隙段计,不进字段暴力统计——段分类
+            # 看终点标志,0910f 改起点无效即此因;尾段终点本就 gp=True
+            pts.append((remap(g['start'] * scale), t['start'], True, False))
+        pts.append((remap(g['end'] * scale), t['end'], False, False))
         if i + 1 < len(gen_words):
             t_gap = tpl_words[i + 1]['start'] - t['end']
             mid = t['end'] + t_gap / 2
-            # 非真气口间隙已在音频域按预算缩(见上),映射自然;真气口保模板间隙
-            g_gap_now = remap(gen_words[i + 1]['start'] * scale) - remap(g['end'] * scale)
-            rb = is_real_breath(mid)
+            # 空当锁模板·人声口径(2026-09-10 两刀之一):旧非真气口目标=gen 现状
+            # (g_gap_now)把生成端乱停顿原样搬进成品。人声停→模板间隙(=气口时长,
+            # 位置与时长都锁);拖腔/贴字→FLOW_SEAM 流过(字提前落位,局部板眼让位
+            # 于人声连续性,下一处人声停间隙重新对齐模板轴)。生成侧多余静音已在
+            # 上面逐处配额删,缺口由间隙段因子拉静音补(无音质损失)
+            rb = is_vp(mid)
+            # 贴字处(模板真实间隙<FLOW_SEAM)字间点 v 不得越过下字 start——越界=
+            # 下字字段 v 跨被吃短,凭空造压向超界;拖腔处 min() 不触发,机制不变
             pts.append((remap(gen_words[i + 1]['start'] * scale),
-                        t['end'] + (t_gap if rb else g_gap_now), rb))
-    pts.append((len(y) / SR44, d_tpl, False))
-    pts.sort()
+                        t['end'] + (t_gap if rb else min(FLOW_SEAM, t_gap)), True, rb))
+    pts.append((len(y) / SR44, d_tpl, True, False))
+    # 排序让字间点在同 (x,v) 处排在字 start 点前(0910e 诊断 97 超界段根因:
+    # 真气口处字间点与下字 start 点坐标相同,默认元组序让字段点排前——「上字
+    # end→下字 start」整段(v 跨=模板气口 0.3s,x 跨=删后 50ms,raw≈6)被当
+    # 字段统计,72/97 超界段皆此伪影,PSOLA 实际执行的 gap 段因子并无问题)
+    pts.sort(key=lambda p: (p[0], p[1], not p[2]))
     mono = []
-    for x, v, rb in pts:
+    for x, v, gp, rb in pts:
         x = max(x, (mono[-1][0] + 0.002) if mono else 0.0)
         v = max(v, (mono[-1][1] + 0.002) if mono else 0.0)
-        mono.append((x, v, rb))
+        mono.append((x, v, gp, rb))
 
-    # DurationTier 因子分段常数(边界内缩 2ms 双点放斜率:积分精确,听感连续)。
-    # 因子=暴力界 0.67~1.5(2026-09-09 星爷实测反转:±15% 限幅下 46% 字被钳,
-    # 连唱长句逐字累积板眼中位漂 787ms——板眼=产品灵魂,贴合优先于拉伸感;
-    # 界与 C 步自愈/F 闸门 warp_violence 同尺,超界字仍钳防崩坏,音质由 E 步
-    # 修复+F 闸门把关)。限幅后字终点偏离量化在下面 beat_dev,F 闸门把关。
+    # 因子=暴力界 0.67~2.5(2026-09-09 星爷实测反转:±15% 限幅下 46% 字被钳,
+    # 连唱长句逐字累积板眼中位漂 787ms——板眼=产品灵魂,贴合优先于拉伸感;界与
+    # C 步自愈/F 闸门 warp_violence 同尺,超界字仍钳防崩坏)。限幅后字终点偏离
+    # 量化在下面 beat_dev,F 闸门把关。eps 仅存于 pairs 有效段判定(执行已换
+    # Signalsmith 段表,不再需要 DurationTier 的 2ms 缩段)。
     eps = 0.002
 
     # 赤字补间隙(2026-09-09 方案2):字级限幅 ±15% 吸收不掉的时长赤字(方言纯
@@ -448,8 +584,10 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
     pairs = [k for k in range(len(mono) - 1)
              if mono[k + 1][0] - mono[k][0] >= 2 * eps + 1e-4]  # 有效段(与因子循环同尺)
     raw = {k: (mono[k + 1][1] - mono[k][1]) / (mono[k + 1][0] - mono[k][0]) for k in pairs}
-    gaps = {k for k in pairs if mono[k + 1][2]}  # 间隙段=终点带真气口标记的段
+    gap_any = {k for k in pairs if mono[k + 1][2]}  # 间隙段(gen 字间静音,拉压无伤)
+    gaps = {k for k in gap_any if mono[k + 1][3]}   # 人声停段=赤字分摊对象(拉长不违和)
     l_now = sum((raw[k] if k in gaps else
+                 float(np.clip(raw[k], 0.2, 5.0)) if k in gap_any else
                  min(max(raw[k], E_FACTOR_LO), E_FACTOR_HI)) *
                 (mono[k + 1][0] - mono[k][0]) for k in pairs)
     deficit = d_tpl - l_now
@@ -481,26 +619,32 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
             if k in gaps:
                 acc += add[k]
             sh[k + 1] = acc
-        mono = [(x, v + s, rb) for (x, v, rb), s in zip(mono, sh)]
+        mono = [(x, v + s, gp, rb) for (x, v, gp, rb), s in zip(mono, sh)]
 
-    factors = []
+    segs = []  # (x0, x1, factor) 源轴连续段表——Signalsmith 逐段 process 执行
     n_over = n_seg = 0
+    prev_end = 0.0
     for k in pairs:
-        (x0, y0, _), (x1, y1, g1) = mono[k], mono[k + 1]
+        (x0, y0, _, _), (x1, y1, g1, _) = mono[k], mono[k + 1]
         raw_k = (y1 - y0) / (x1 - x0)
-        if g1:  # 间隙段:拉静音无伤,不钳,不计超限统计
+        if x0 > prev_end + 1e-9:
+            segs.append((prev_end, x0, 1.0))  # pairs 排除的微缺口垫 1.0 直通
+        if g1:  # 间隙段(人声停/贴字皆是 gen 静音):拉压无伤,不钳,不计超限统计
             s = float(np.clip(raw_k, 0.2, 5.0))
         else:
             n_seg += 1
             n_over += raw_k < E_FACTOR_LO or raw_k > E_FACTOR_HI
             s = float(np.clip(raw_k, E_FACTOR_LO, E_FACTOR_HI))
-        factors.append((x0 + eps, s))
-        factors.append((x1 - eps, s))
-    factors.insert(0, (0.0, factors[0][1]))
-    factors.append((len(y) / SR44, factors[-1][1]))
+        segs.append((x0, x1, s))
+        prev_end = x1
+    total = len(y) / SR44
+    if total > prev_end + 1e-9:
+        segs.append((prev_end, total, segs[-1][2]))  # 尾段沿用末因子(旧链 extension 同款)
+    factors = [(x, s) for x0, x1, s in segs for x in (x0, x1)]  # beat_dev 断点表(重复端点=零长区间,cum/searchsorted 均安全)
 
-    # 字级板眼贴合度(2026-09-09 板眼=产品灵魂):限幅后字终点执行位置=factors
-    # 分段常数积分 Σs_k×段长——控制误差口径,精确无测量噪声(成品二次 MMSFA 对齐
+    # 字级板眼贴合度(2026-09-09 板眼=产品灵魂):限幅后字终点执行位置=segs 段表
+    # 积分 Σs_k×段长(Signalsmith 全段恒比率执行,比旧 eps 缩段更精确)——控制
+    # 误差口径,精确无测量噪声(成品二次 MMSFA 对齐
     # 同音频抖动 ±0.3s 不可用)。每相邻字对 |执行间隔−模板间隔| → 中位/p95/超 150ms
     # 占比落盘 beat_dev.json,F 闸门消费;持续超标=回 C 步收紧句级 rate。
     fx = [p[0] for p in factors]
@@ -527,13 +671,15 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
     with open(os.path.join(cache, 'beat_dev.json'), 'w') as f:
         json.dump(beat, f, ensure_ascii=False, indent=1)
 
-    snd = parselmouth.Sound(y.astype(np.float64), SR44)
-    manip = call(snd, 'To Manipulation', 0.01, 75, 500)
-    tier = call('Create DurationTier', 'dur', 0, len(y) / SR44)
-    for x, v in factors:
-        call(tier, 'Add point', x, v)
-    call([manip, tier], 'Replace duration tier')
-    z = call(manip, 'Get resynthesis (overlap-add)').values[0].astype(np.float32)
+    # 样本精确计数:spans 累计取整出 in_counts(diff 口径 Σ=len(y),残差归最长段
+    # 兜底),调整后重算 out_counts(因子精确);管线 factor=out/in,传计数无需
+    # 方向换算(Signalsmith seek 才用 1/factor,绑定内部已处理)。
+    spans = np.array([b - a for a, b, _ in segs])
+    in_counts = np.diff(np.round(np.concatenate([[0.0], np.cumsum(spans)]) * SR44)).astype(np.int64)
+    in_counts[int(np.argmax(in_counts))] += len(y) - int(in_counts.sum())
+    fac = np.array([s for _, _, s in segs])
+    out_counts = np.round(in_counts * fac).astype(np.int64)
+    z = ss_stretch.stretch_segments(y.astype(np.float32), in_counts, out_counts, fac, float(SR44))
 
     # 能量包络移植(时间等效:hop 10ms@SR44,0.1s 平滑,GAIN_RANGE 同源)。
     # 模板包络中值滤波(31帧=0.31s)去竹板打击瞬态;静音门控 -36dB:成品近静音帧
@@ -551,7 +697,7 @@ def step_d(gen_path: str, tpl_y: np.ndarray, tpl_words: list, gen_words: list, c
     silent = g[:len(ratio)] < g.max() * 10 ** (-36 / 20)
     ratio[silent] = 1.0
     gains = np.repeat(ratio, hop)
-    if len(gains) < len(z):  # PSOLA 重合成按基音粒度离散,可超因子积分几百样本:尾帧沿用
+    if len(gains) < len(z):  # 包络帧网格(hop 10ms)短于拉伸输出时:尾帧沿用
         gains = np.pad(gains, (0, len(z) - len(gains)), mode='edge')
     z = (z * gains[:len(z)]).astype(np.float32)
 
@@ -695,7 +841,7 @@ def main():
         sys.exit('模板标注缺失:先跑 B 步')
 
     if run('C') and not cached('gen.wav'):
-        step_c(text, api, cache, json.load(open(cached('tpl_words.json'))))
+        step_c(text, api, cache, json.load(open(cached('tpl_words.json'))), tpl_y)
     if not cached('gen_words.json'):
         sys.exit('方言版缺失:先跑 C 步')
 

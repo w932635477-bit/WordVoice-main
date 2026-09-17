@@ -5,12 +5,25 @@ import onnxruntime
 import torch
 import torchaudio
 import torchaudio.compliance.kaldi as kaldi
+import soundfile as sf
 import json
 from tqdm import tqdm
 
 
+def load_audio(path):
+    # 云机坑:torch 2.8+cu128 的 from_numpy 对 numpy 1.26 ABI 协商失败(torchaudio.load 内部走它)
+    # 换 soundfile 直读 + as_tensor(拷贝桥),输出与 torchaudio.load 同语义 (C,T) float32
+    data, sample_rate = sf.read(path, dtype="float32", always_2d=False)
+    audio = torch.as_tensor(data)
+    if audio.dim() == 1:
+        audio = audio.unsqueeze(0)
+    else:
+        audio = audio.t()
+    return audio, sample_rate
+
+
 def single_job(utt):
-    audio, sample_rate = torchaudio.load(utt2wav[utt], backend="soundfile")
+    audio, sample_rate = load_audio(utt2wav[utt])
     if sample_rate != 16000:
         audio = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=16000)(audio)
     feat = kaldi.fbank(audio,

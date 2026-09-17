@@ -165,7 +165,7 @@ sort: !name:cosyvoice.dataset.processor.sort
     sort_size: 500  # sort_size should be less than shuffle_size
 batch: !name:cosyvoice.dataset.processor.batch
     batch_type: 'dynamic'
-    max_frames_in_batch: 25000  # flow: 40000
+    max_frames_in_batch: 5000  # 4090 24G 显存墙:冒烟100句 6000 稳(9-10 实测);首训 49h 真实长句 6000 两炸(9-11,expandable_segments 亦仅撑 4min),降 5000+expandable 试探,再炸则 4000; flow: 40000
 padding: !name:cosyvoice.dataset.processor.padding
     use_spk_embedding: False # change to True during sft
 wordvoice_padding: !name:cosyvoice.dataset.processor.wordvoice_padding
@@ -209,7 +209,7 @@ train_conf:
     scheduler: constantlr # change to constantlr during sft
     scheduler_conf:
         warmup_steps: 2500
-    max_epoch: 10
+    max_epoch: 3
     grad_clip: 5
     accum_grad: 2
     log_interval: 100
